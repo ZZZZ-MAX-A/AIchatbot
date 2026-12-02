@@ -56,9 +56,20 @@ class EphemeralPersonaHistory:
              "occurred_at": instant.isoformat() if instant else "", "time_kind": "platform_sent" if instant else ""},
             {"role": "assistant", "content": assistant_content.strip(), "created_at": now},
         ]
+        self._append(session_key, turn, max_messages)
+
+    def append_assistant_message(
+        self, session_key: str, content: str, max_messages: int, *, sent_at: str,
+    ) -> None:
+        self._append(session_key, [
+            {"role": "assistant", "content": content.strip(), "created_at": sent_at,
+             "occurred_at": sent_at, "time_kind": "proactive_sent"},
+        ], max_messages)
+
+    def _append(self, session_key: str, items: list[Message], max_messages: int) -> None:
         with self._lock:
             messages = self._messages.setdefault(session_key, [])
-            messages.extend(turn)
+            messages.extend(items)
             if max_messages > 0 and len(messages) > max_messages:
                 del messages[:-max_messages]
 

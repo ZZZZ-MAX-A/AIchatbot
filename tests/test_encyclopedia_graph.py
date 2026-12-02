@@ -85,6 +85,103 @@ class EncyclopediaGraphTests(unittest.IsolatedAsyncioTestCase):
         service.lookup.assert_awaited_once_with({"candidate_terms": ["公共人物"]})
         self.assertEqual(calls[1][1]["messages"][-1]["role"], "tool")
 
+    async def test_browse_intent_tool_uses_same_reply_loop_without_encyclopedia_pollution(self):
+        from unittest.mock import Mock
+        intent_tools = SimpleNamespace(context='trusted pending to-do context',
+            schema={'type': 'function', 'function': {'name': 'manage_bilibili_browse_intent'}},
+            execute=Mock(return_value={'status': 'queued', 'message_sent': False}))
+        arguments = {'action': 'arrange', 'topic': '猫咪日常', 'reason': '聊天引起兴趣', 'source': 'aike'}
+        tool = SimpleNamespace(id='intent-1', function=SimpleNamespace(name='manage_bilibili_browse_intent',
+            arguments=json.dumps(arguments)))
+        reply, calls, obs, service = await self.invoke(self.config(), '下次看看猫咪', role='aike',
+            bilibili_intent_tools=intent_tools, allow_encyclopedia=False,
+            responses=[SimpleNamespace(content=None, tool_calls=[tool]), SimpleNamespace(content='下次留意一下', tool_calls=[])])
+        self.assertEqual(reply, '下次留意一下')
+        intent_tools.execute.assert_called_once_with(arguments)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][1]['tool_choice'], 'none')
+        self.assertEqual(obs['bilibili_intent_tool_statuses'], ['queued'])
+        self.assertEqual(obs['encyclopedia_tool_statuses'], [])
+        service.lookup.assert_not_awaited()
+
+    async def test_follow_up_draft_is_prepared_in_tool_loop_and_kept_out_of_encyclopedia_status(self):
+        follow_up = self.llm.FollowUpTools()
+        call = SimpleNamespace(id="follow-up-1", function=SimpleNamespace(
+            name=follow_up.schema["function"]["name"],
+            arguments=json.dumps({"delay_minutes": 20, "message": "刚才的测试跑得怎么样？"}),
+        ))
+        reply, requests, observation, _ = await self.invoke(
+            self.config(), "我去跑测试了", role="aike", follow_up_tools=follow_up,
+            allow_encyclopedia=False, responses=[
+                SimpleNamespace(content=None, tool_calls=[call]),
+                SimpleNamespace(content="好，你先去跑。", tool_calls=[]),
+            ],
+        )
+        self.assertEqual(reply, "好，你先去跑。")
+        self.assertEqual(follow_up.draft.message, "刚才的测试跑得怎么样？")
+        self.assertEqual(follow_up.draft.delay_minutes, 20)
+        self.assertEqual(len(requests), 2)
+        self.assertIn(follow_up.schema, requests[0][1]["tools"])
+        self.assertEqual(requests[1][1]["tool_choice"], "none")
+        self.assertEqual(observation["follow_up_tool_statuses"], ["prepared"])
+        self.assertEqual(observation["encyclopedia_tool_statuses"], [])
+
+    async def test_browse_intent_and_encyclopedia_can_execute_in_one_turn(self):
+        from unittest.mock import Mock
+        intent_tools = SimpleNamespace(context='pending to-do',
+            schema={'type': 'function', 'function': {'name': 'manage_bilibili_browse_intent'}},
+            execute=Mock(return_value={'status': 'cancelled'}))
+        tools = [SimpleNamespace(id='intent', function=SimpleNamespace(name='manage_bilibili_browse_intent',
+                    arguments='{"action":"cancel","intent_id":"known-id"}')),
+                 SimpleNamespace(id='lookup', function=SimpleNamespace(name='lookup_unknown_slang',
+                    arguments='{"candidate_terms":["公共人物"]}'))]
+        _, calls, obs, service = await self.invoke(self.config(), '那个别找了，这个人是谁', role='aike',
+            bilibili_intent_tools=intent_tools, responses=[SimpleNamespace(content=None, tool_calls=tools),
+                SimpleNamespace(content='角色回复', tool_calls=[])])
+        self.assertEqual(len(calls[0][1]['tools']), 2)
+        self.assertEqual(obs['bilibili_intent_tool_statuses'], ['cancelled'])
+        self.assertEqual(obs['encyclopedia_tool_calls'], 1)
+        service.lookup.assert_awaited_once()
+
+    async def test_follow_up_schema_rejection_retries_ordinary_chat(self):
+        follow_up = self.llm.FollowUpTools()
+
+        class ToolRejected(Exception):
+            status_code = 400
+
+        reply, requests, observation, _ = await self.invoke(
+            self.config(), "我去跑测试了", role="aike", follow_up_tools=follow_up,
+            allow_encyclopedia=False, responses=[
+                ToolRejected(), SimpleNamespace(content="好，你先去跑。", tool_calls=[]),
+            ],
+        )
+        self.assertEqual(reply, "好，你先去跑。")
+        self.assertIsNone(follow_up.draft)
+        self.assertNotIn("tools", requests[1][1])
+        self.assertNotIn(follow_up.context, [message["content"] for message in requests[1][1]["messages"]])
+        self.assertEqual(observation["follow_up_tool_statuses"], ["endpoint_rejected"])
+
+    async def test_intent_mutation_budget_and_malformed_arguments_are_bounded(self):
+        from unittest.mock import Mock
+        intent_tools = SimpleNamespace(context='pending to-do',
+            schema={'type': 'function', 'function': {'name': 'manage_bilibili_browse_intent'}},
+            execute=Mock(return_value={'status': 'listed'}))
+        tools = [SimpleNamespace(id=str(n), function=SimpleNamespace(name='manage_bilibili_browse_intent',
+            arguments=args)) for n, args in enumerate(['bad json', '{"action":"list"}', '{"action":"list"}'])]
+        _, calls, obs, service = await self.invoke(self.config(), '查看待办', role='aike',
+            bilibili_intent_tools=intent_tools, allow_encyclopedia=False,
+            responses=[SimpleNamespace(content=None, tool_calls=tools), SimpleNamespace(content='角色回复', tool_calls=[])])
+        intent_tools.execute.assert_called_once()
+        self.assertEqual(obs['bilibili_intent_tool_statuses'], ['invalid_arguments', 'listed', 'budget_exceeded'])
+        self.assertEqual(len(calls), 2)
+
+    async def test_unregistered_bilibili_tool_cannot_mutate_anything(self):
+        tool = SimpleNamespace(id='bad', function=SimpleNamespace(name='manage_bilibili_browse_intent', arguments='{}'))
+        _, calls, obs, service = await self.invoke(self.config(), '普通聊天', role='aike',
+            responses=[SimpleNamespace(content=None, tool_calls=[tool]), SimpleNamespace(content='角色回复', tool_calls=[])])
+        self.assertEqual(obs['encyclopedia_tool_statuses'], ['unsupported_tool'])
+        service.lookup.assert_not_awaited()
+
     async def test_linyin_explicit_query_uses_one_persona_request_without_planner(self):
         _, calls, obs, service = await self.invoke(self.config(), "查一下初音未来")
         self.assertEqual(len(calls), 1)

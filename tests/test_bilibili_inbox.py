@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
 import importlib.util
 import json
 import os
+import sqlite3
 from pathlib import Path
 import subprocess
 import sys
@@ -56,6 +57,11 @@ class InboxTests(unittest.TestCase):
         self.writer.config = NS()
         self.writer.scope = HistoryScope(self.store.scope)
         self.writer.store = BilibiliHistoryStore(self.home / "history.db")
+        emotes = patch("src.bilibili_emotes.native_catalogue", return_value=({
+            "[脱单doge]": {"label":"合成doge", "size":1},
+            "[热词系列_好耶]": {"label":"好耶", "size":2}}, {"status":"loaded", "small":1, "large":1}))
+        emotes.start()
+        self.addCleanup(emotes.stop)
 
     def client(self, pages):
         requests = []
@@ -80,6 +86,153 @@ class InboxTests(unittest.TestCase):
     @contextmanager
     def browser(self, client):
         yield NS(account_client=client)
+
+    @contextmanager
+    def generated(self, model):
+        account = MagicMock()
+        account.send_private_message.side_effect = lambda *a, **k: PrivateMessageResult(
+            True, False, 200, 0, "", f"synthetic-receipt-{account.send_private_message.call_count}")
+        with patch("src.bilibili_history_bridge.BilibiliHistoryWriter", return_value=self.writer), \
+             patch("src.bilibili_memory.load_owner_memory", return_value=None), \
+             patch("src.bilibili_persona.persona_settings", return_value=("role", NS(), False)), \
+             patch("src.bilibili_persona.PersonaModel", return_value=model), \
+             patch("src.bilibili_inbox.inbox_browser", side_effect=lambda *_: self.browser(account)), \
+             patch("src.plugins.ai_chat.rag.providers.build_embedding_provider", side_effect=RuntimeError("offline")):
+            yield account
+
+    def test_video_image_and_emote_normalization_never_trusts_revoked_media(self):
+        video = raw(1, kind=7, content=json.dumps({"source": 5, "bvid": "BV1xx411c7mD"}))
+        self.assertEqual(normalize_message(video, BINDING)["videos"], [{"bvid": "BV1xx411c7mD"}])
+        image = raw(2, kind=2, content=json.dumps({"url": "https://message.biliimg.com/bfs/im_new/test.jpg"}))
+        self.assertIn("image", normalize_message(image, BINDING))
+        for original in (video, image):
+            revoked = normalize_message({**original, "msg_status": 1}, BINDING)
+            self.assertTrue(revoked["unavailable"])
+            self.assertNotIn("videos", revoked)
+            self.assertNotIn("image", revoked)
+        self.assertEqual(normalize_message(raw(3, text="[脱单doge]"), BINDING)["emotes"], ["[脱单doge]"])
+
+    def test_upgrade_changes_only_unbatched_old_placeholders_without_moving_cursor(self):
+        self.store.initialize(0)
+        original = normalize_message(raw(1, kind=7, content=json.dumps({"source": 5, "bvid": "BV1xx411c7mD"})), BINDING)
+        old = {k:v for k,v in original.items() if k != "videos"}
+        old["text"] = "[主人发来非文字消息，当前尚未解析此消息的内容]"
+        self.store.ingest([old], 1, self.now)
+        self.assertEqual(self.store.upgrade_pending_media([original]), 1)
+        self.assertEqual(self.store.state()["cursor"], 1)
+        self.assertEqual(self.store.upgrade_pending_media([original]), 0)
+        key = self.store.create_batch(self.now + 5, self.policy)
+        self.assertEqual(self.store.batch(key)["messages"][0]["videos"], original["videos"])
+        self.assertEqual(self.store.upgrade_pending_media([original]), 0)
+
+    def test_legacy_batch_schema_upgrades_without_deleting_receipts_or_drafts(self):
+        with closing(sqlite3.connect(self.store.path)) as c, c:
+            c.execute("""CREATE TABLE inbox_batches(scope TEXT NOT NULL,id TEXT NOT NULL,status TEXT NOT NULL,created REAL NOT NULL,
+                draft TEXT NOT NULL DEFAULT '',request_id TEXT NOT NULL DEFAULT '',confirmed_at TEXT NOT NULL DEFAULT '',
+                archived INTEGER NOT NULL DEFAULT 0,usage TEXT NOT NULL DEFAULT '[]',
+                confirmation_kind TEXT NOT NULL DEFAULT 'send_confirmed',PRIMARY KEY(scope,id))""")
+            c.execute("INSERT INTO inbox_batches(scope,id,status,created,draft,request_id) VALUES(?,?,'sent',?,?,?)",
+                      (self.store.scope,'old-batch',self.now,'original-draft','original-receipt'))
+        with self.store.connect(write=True) as c:
+            row=c.execute("SELECT draft,request_id,media_status FROM inbox_batches WHERE id='old-batch'").fetchone()
+        self.assertEqual(tuple(row),('original-draft','original-receipt','{}'))
+
+    def test_owner_video_and_picture_results_reach_reply_with_same_memory_and_one_delivery(self):
+        key = self.queue([raw(1, kind=7, content=json.dumps({"source":5, "bvid":"BV1xx411c7mD"})),
+                          raw(2, kind=2, content=json.dumps({"url":"https://message.biliimg.com/bfs/im_new/test.jpg"}))])
+        model = MagicMock(usage=[])
+        model.ask.return_value = {"reply":"看这段时有点紧张呢。", "native_emote":"[脱单doge]"}
+        verified = {"status":"summarized", "bvid":"BV1xx411c7mD", "claims":[{"text":"合成内容"}], "impression":"紧张"}
+        images = [{"id":"I1", "data_url":"synthetic-pixels"}]
+        with self.generated(model) as account, \
+             patch("src.bilibili_inbox_media.read_owner_video", return_value=verified) as read, \
+             patch("src.bilibili_inbox_media.load_owner_images", return_value=(images, [{"id":"I1"}], [{"status":"attached"}])):
+            self.assertEqual(generate_reply(self.store, BINDING, NS(), key), "sent")
+        read.assert_called_once()
+        data = model.ask.call_args.args[1]
+        self.assertEqual(data["verified_video_content"], [verified])
+        self.assertTrue(data["video_content_available"])
+        self.assertEqual(data["owner_image_evidence"], [{"id":"I1"}])
+        self.assertIn("images", model.ask.call_args.kwargs)
+        self.assertEqual(images, [])
+        self.assertEqual(account.send_private_message.call_count, 1)
+        self.assertEqual(account.send_private_message.call_args.args[1], "看这段时有点紧张呢。[脱单doge]")
+        self.assertEqual(json.loads(self.store.batch(key)["media_status"])["verified_videos"], 1)
+
+    def test_failed_video_and_multiple_links_do_not_invent_evidence_or_multiply_model_calls(self):
+        key = self.queue([raw(1, text="看看 BV1xx411c7mD 和 BV1yy411c7mD")])
+        model = MagicMock(usage=[])
+        model.ask.return_value = {"reply":"视频这次没读到内容。", "native_emote":"[unverified]"}
+        with self.generated(model) as account, \
+             patch("src.bilibili_inbox_media.read_owner_video", side_effect=RuntimeError("private-source-error")) as read:
+            self.assertEqual(generate_reply(self.store, BINDING, NS(), key), "sent")
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(model.ask.call_count, 1)
+        data = model.ask.call_args.args[1]
+        self.assertEqual(data["verified_video_content"], [])
+        self.assertFalse(data["video_content_available"])
+        self.assertEqual([v["status"] for v in data["owner_video_inputs"]], ["unavailable", "deferred"])
+        self.assertEqual(data["owner_video_inputs"][0]["failure_code"], "owner_video_unclassified")
+        self.assertTrue(all(v["failure_explanation"] for v in data["owner_video_inputs"]))
+        self.assertNotIn("private-source-error", json.dumps(data))
+        sent = account.send_private_message.call_args.args[1]
+        self.assertIn("具体原因尚未定位", sent)
+        self.assertIn("其余视频本次未处理", sent)
+        self.assertLessEqual(len(sent), 300)
+
+    def test_card_with_caption_waits_for_success_then_sends_only_one_reply(self):
+        key = self.queue([raw(1, kind=7, content=json.dumps({"source":5, "bvid":"BV1xx411c7mD"})),
+                          raw(2, text="这个反转好看吗？")])
+        model = MagicMock(usage=[])
+        events = []
+        def answer(task, data):
+            events.append("reply")
+            self.assertTrue(data["video_content_available"])
+            self.assertEqual(data["owner_current_messages"][-1]["text"], "这个反转好看吗？")
+            return {"reply":"这个反转确实很有趣。"}
+        model.ask.side_effect = answer
+        with self.generated(model) as account, patch("src.bilibili_inbox_media.read_owner_video",
+            side_effect=lambda *a, **k: events.append("read") or {"status":"summarized", "claims":[]}):
+            self.assertEqual(generate_reply(self.store, BINDING, NS(), key), "sent")
+        self.assertEqual(events, ["read", "reply"])
+        self.assertEqual(account.send_private_message.call_count, 1)
+        self.assertEqual(account.send_private_message.call_args.args[1], "这个反转确实很有趣。")
+
+    def test_quote_failure_is_explained_in_actual_reply_even_if_model_claims_still_loading(self):
+        key = self.queue([raw(1, kind=7, content=json.dumps({"source":5, "bvid":"BV1xx411c7mD"})),
+                          raw(2, text="这条呢？")])
+        model = MagicMock(usage=[])
+        model.ask.return_value = {"reply":"视频还没理解完，等会看完再告诉你。"}
+        rejected = {"status":"summary_error", "failure_code":"subtitle_quote_mismatch",
+                    "source_status":"available", "understanding_status":"rejected"}
+        with self.generated(model) as account, patch("src.bilibili_inbox_media.read_owner_video", return_value=rejected):
+            self.assertEqual(generate_reply(self.store, BINDING, NS(), key), "sent")
+        sent = account.send_private_message.call_args.args[1]
+        self.assertEqual(account.send_private_message.call_count, 1)
+        self.assertIn("已取得视频材料", sent)
+        self.assertIn("引用与对应字幕或语音转写原文对不上", sent)
+        self.assertIn("本次处理已结束", sent)
+        self.assertNotIn("还没理解完", sent)
+        self.assertNotIn("等会", sent)
+        self.assertNotIn("没有字幕", sent)
+        self.assertEqual(self.store.batch(key)["draft"], sent)
+
+    def test_emote_is_optional_and_never_makes_a_valid_reply_exceed_send_limit(self):
+        key = self.queue()
+        model = MagicMock(usage=[])
+        model.ask.return_value = {"reply":"字" * 300, "native_emote":"[脱单doge]"}
+        with self.generated(model) as account:
+            self.assertEqual(generate_reply(self.store, BINDING, NS(), key), "sent")
+        self.assertEqual(len(account.send_private_message.call_args.args[1]), 300)
+
+    def test_large_native_emote_is_a_verified_marker_in_the_same_text_delivery(self):
+        key = self.queue()
+        model = MagicMock(usage=[])
+        model.ask.return_value = {"reply":"好呀！", "native_emote":"[热词系列_好耶]"}
+        with self.generated(model) as account:
+            self.assertEqual(generate_reply(self.store, BINDING, NS(), key), "sent")
+        self.assertEqual(account.send_private_message.call_args.args[1], "好呀！[热词系列_好耶]")
+        self.assertEqual(account.send_private_message.call_count, 1)
 
     def test_defaults_validate_and_boolean_or_extra_configuration_is_rejected(self):
         self.policy.validate()
@@ -318,10 +471,12 @@ class InboxTests(unittest.TestCase):
             "from scripts.bilibili_inbox import start_background; "
             f"print(json.dumps(start_background(Path(os.environ['AIKE_BILIBILI_HOME']),[sys.executable,'-u','-c',{code!r}])))"
         )
+        worker_pid = None
         try:
             result = subprocess.run([sys.executable, '-c', launch], cwd=root, env=env,
                 capture_output=True, timeout=10, check=True)
             self.assertEqual(json.loads(result.stdout)["status"], "started")
+            worker_pid = json.loads(result.stdout)['pid']
             self.assertTrue(self.store.is_running())
         finally:
             if self.store.is_running():
@@ -332,6 +487,24 @@ class InboxTests(unittest.TestCase):
                 if self.store.is_running():
                     import signal
                     os.kill(self.store.state()["pid"], signal.SIGTERM)
+            if sys.platform == 'win32' and worker_pid is not None:
+                # The lock releases in run_inbox's finally, before interpreter
+                # shutdown closes redirected logs. Wait for the actual launcher
+                # process too, so TemporaryDirectory never races its log handles.
+                import ctypes
+                from ctypes import wintypes
+                kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+                kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+                kernel.OpenProcess.restype = wintypes.HANDLE
+                kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+                kernel.WaitForSingleObject.restype = wintypes.DWORD
+                kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+                handle = kernel.OpenProcess(0x00100000, False, worker_pid)
+                if handle:
+                    try:
+                        self.assertEqual(kernel.WaitForSingleObject(handle, 5000), 0)
+                    finally:
+                        kernel.CloseHandle(handle)
         self.assertFalse(self.store.is_running())
 
     def test_background_launcher_reports_immediate_worker_exit(self):

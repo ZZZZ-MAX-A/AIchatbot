@@ -1364,6 +1364,8 @@ PERSONA_LLM_BASE_URL=https://api.shuaiapi.com/v1
 PERSONA_LLM_MODEL=grok-4.5
 PERSONA_LLM_TIMEOUT_SECONDS=90
 PERSONA_LLM_NUM_CTX=4096
+# 仅用于 PERSONA_LLM_PROVIDER=ollama：本地人格聊天的默认生成上限（num_predict）。
+# 不限制 openai 兼容云端接口（如 Grok）或爱可聊天；调用方显式指定的上限优先。
 PERSONA_LLM_MAX_TOKENS=640
 PERSONA_LLM_KEEP_ALIVE_SECONDS=0
 ```

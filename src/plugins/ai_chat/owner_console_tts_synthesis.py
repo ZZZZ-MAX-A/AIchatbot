@@ -41,8 +41,7 @@ TTS_SYNTHESIS_OUTPUT_BYTES_LIMIT = 50 * 1024 * 1024
 TTS_SYNTHESIS_DURATION_TOLERANCE_MS = 250
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 TTS_SYNTHESIS_OUTPUT_ROOT = PROJECT_ROOT / "temp_audio"
-INDEXTTS_ROOT = PROJECT_ROOT / "tts-validation" / "index-tts-main"
-INDEXTTS_PYTHON = INDEXTTS_ROOT / ".venv" / "Scripts" / "python.exe"
+PROJECT_PYTHON = PROJECT_ROOT / ".venv" / "Scripts" / "python.exe"
 TTS_SERVICE_SCRIPT = PROJECT_ROOT / "src" / "plugins" / "ai_chat" / "tts_service.py"
 
 
@@ -269,12 +268,12 @@ def _http_post_synthesis(base_url: str, payload: Mapping[str, object]) -> TtsHtt
 
 
 def _start_managed_tts_process(token: str) -> ManagedTtsProcess:
-    if not INDEXTTS_PYTHON.is_file() or not TTS_SERVICE_SCRIPT.is_file():
+    if not PROJECT_PYTHON.is_file() or not TTS_SERVICE_SCRIPT.is_file():
         raise FileNotFoundError("TTS runtime is unavailable")
     env = os.environ.copy()
     env["TTS_LIFECYCLE_OWNER_TOKEN"] = token
     kwargs: dict[str, object] = {
-        "cwd": str(INDEXTTS_ROOT),
+        "cwd": str(PROJECT_ROOT),
         "env": env,
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
@@ -284,7 +283,7 @@ def _start_managed_tts_process(token: str) -> ManagedTtsProcess:
     if sys.platform.startswith("win"):
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
     return subprocess.Popen(
-        [str(INDEXTTS_PYTHON), str(TTS_SERVICE_SCRIPT)],
+        [str(PROJECT_PYTHON), str(TTS_SERVICE_SCRIPT)],
         **kwargs,
     )
 

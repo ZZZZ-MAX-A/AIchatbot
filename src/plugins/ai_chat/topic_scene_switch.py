@@ -306,7 +306,7 @@ async def switch_topic_scene(
             summarized = True
 
     try:
-        clear_session(key)
+        clear_session(key, preserve_history=True)
     except Exception:
         return TopicSwitchResult(
             ok=False,

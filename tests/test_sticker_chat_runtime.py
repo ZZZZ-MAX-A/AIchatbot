@@ -95,6 +95,7 @@ class StickerChatRuntimeTests(unittest.IsolatedAsyncioTestCase):
             '_chat_sticker_attachment_locks': {}, '_remote_sticker_classifier_sample_id': 0,
             'VISION_FAILURE_REPLY': 'vision failed', 'update_chat_commit': Mock(),
             'send_chat_reply_bubbles': AsyncMock(return_value=1),
+            'record_chat_reply_for_follow_up': Mock(),
             'build_chat_turn': lambda user, assistant: SimpleNamespace(stored_user=user, stored_assistant=assistant),
             'persist_scoped_chat_turn': AsyncMock(), 'schedule_scoped_chat_compression': AsyncMock(),
             'should_count_private_trial': lambda event: False,

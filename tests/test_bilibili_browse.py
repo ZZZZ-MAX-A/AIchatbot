@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from pathlib import Path
 import subprocess
 import sys
@@ -13,6 +14,7 @@ import httpx
 from src.bilibili_connector import BilibiliClient, BilibiliCredentials, BilibiliBinding, BilibiliConnectorError
 from src.bilibili_browse import (
     BrowseClient, MAX_BYTES, markdown_text, preview, safe_subtitle_url, save_report, sign_wbi, validate_selection,
+    SummaryValidationError, validate_summary,
 )
 from src.bilibili_persona import PersonaModel
 from src.bilibili_diagnostics import DiagnosticLog
@@ -115,6 +117,73 @@ class BrowseTests(unittest.TestCase):
         self.assertEqual(result["candidates"][0]["sources"], ["home", "following"])
         self.assertEqual(result["sources"]["home"]["accepted"], 1)
 
+    def test_intent_search_is_one_small_public_query_and_merges_candidates(self):
+        original = self.api
+        def api(request):
+            if request.url.path.endswith('/search/type'):
+                self.requests.append(request)
+                self.assertEqual(request.url.path, '/x/web-interface/wbi/search/type')
+                self.assertEqual({k: v for k, v in request.url.params.items() if k not in {'wts','w_rid'}}, {'search_type': 'video', 'keyword': '测试主题',
+                    'page': '1', 'page_size': '3', 'order': 'totalrank'})
+                self.assertIn('w_rid', request.url.params)
+                return httpx.Response(200, json={'code': 0, 'data': {'result': [
+                    {'type': 'video', 'bvid': BV1, 'title': '<em>测试</em>'},
+                    {'type': 'video', 'bvid': BV1, 'title': '重复'},
+                    {'type': 'live', 'bvid': BV2}, {'type': 'video', 'bvid': BV2, 'is_ad': True}]}})
+            return original(request)
+        self.account_http._transport = httpx.MockTransport(api)
+        class IntentModel(FakeModel):
+            def ask(inner, task, data):
+                self.assertEqual(data['browse_intent'], {'topic': '测试主题', 'source': 'owner'})
+                result = super().ask(task, data)
+                if task == 'summarize':
+                    result['intent_match'] = True
+                return result
+        model = IntentModel()
+        report = preview(self.browser, BINDING, model, max_selected=1,
+                         browse_intent={'id': 'task', 'version': 1, 'topic': '测试主题', 'source': 'owner', 'reason': 'PRIVATE_REASON'})
+        self.assertEqual(report['sources']['intent_search']['accepted'], 1)
+        self.assertEqual(report['candidates'][0]['sources'], ['home', 'following', 'intent_search'])
+        self.assertTrue(report['results'][0]['intent_match'])
+        self.assertEqual(len(model.usage), 2)
+        self.assertNotIn('PRIVATE_REASON', json.dumps(report))
+
+    def test_search_failure_preserves_normal_feeds_and_does_not_retry(self):
+        original = self.api
+        search_calls = []
+        def api(request):
+            if request.url.path.endswith('/search/type'):
+                search_calls.append(request)
+                return httpx.Response(412)
+            return original(request)
+        self.account_http._transport = httpx.MockTransport(api)
+        model = FakeModel(select=False)
+        report = preview(self.browser, BINDING, model, max_selected=1,
+                         browse_intent={'id': 'task', 'version': 1, 'topic': '测试主题', 'source': 'owner'})
+        self.assertEqual(len(search_calls), 1)
+        self.assertEqual(report['status'], 'partial')
+        self.assertEqual(len(report['candidates']), 1)
+        self.assertEqual(len(model.usage), 1)
+        self.assertEqual(report['results'], [])
+
+    def test_search_verification_voucher_is_blocked_and_never_saved_or_retried(self):
+        original = self.api
+        search_calls = []
+        def api(request):
+            if request.url.path.endswith('/search/type'):
+                search_calls.append(request)
+                return httpx.Response(200, json={'code': 0, 'data': {'v_voucher': 'PRIVATE_VOUCHER'}})
+            return original(request)
+        self.account_http._transport = httpx.MockTransport(api)
+        report = preview(self.browser, BINDING, FakeModel(select=False), max_selected=1,
+                         browse_intent={'id': 'task', 'version': 1, 'topic': '测试主题', 'source': 'owner'})
+        self.assertEqual(len(search_calls), 1)
+        self.assertEqual(report['sources']['intent_search']['status'], 'error')
+        self.assertTrue(any(e.get('blocked') is True and e.get('stage') == 'search' for e in self.browser.diagnostics.events))
+        self.assertNotIn('PRIVATE_VOUCHER', json.dumps(self.browser.diagnostics.events))
+        self.assertEqual(report['status'], 'partial')
+        self.assertEqual(report['browse_intent']['status'], 'pending')
+
     def test_source_failures_are_independent_from_empty(self):
         self.home_error = self.following_empty = True
         report = preview(self.browser, BINDING)
@@ -198,6 +267,58 @@ class BrowseTests(unittest.TestCase):
         self.assertEqual(report["status"], "error")
         self.assertFalse(report["results"][0]["eligible_to_share"])
         self.assertEqual(report["results"][0]["draft"], "")
+        facts = report["results"][0]["summary_diagnostic"]
+        self.assertEqual(facts["failure_code"], "subtitle_quote_mismatch")
+        self.assertEqual(facts["failure_step"], "summary_validation")
+        self.assertEqual(facts["claim_index"], 1)
+        self.assertEqual(facts["claim_count"], 1)
+        self.assertEqual(facts["segments"], 1)
+        self.assertEqual(facts["quote_characters"], len("根本不存在的原句"))
+        row = next(r for r in self.browser.diagnostics.events if r["event"] == "validation_failed")
+        self.assertEqual({k: row[k] for k in facts}, facts)
+        with tempfile.TemporaryDirectory() as directory:
+            jp, mp = save_report(report, Path(directory))
+            self.assertEqual(json.loads(jp.read_text(encoding="utf-8"))["results"][0]["summary_diagnostic"], facts)
+            self.assertIn(markdown_text("subtitle_quote_mismatch"), mp.read_text(encoding="utf-8"))
+        self.assertNotIn("根本不存在的原句", self.browser.diagnostics.path.read_text(encoding="utf-8"))
+
+    def test_intent_summary_reports_missing_and_invalid_match_separately(self):
+        original = self.api
+        def api(request):
+            if request.url.path.endswith('/search/type'):
+                return httpx.Response(200, json={'code': 0, 'data': {'result': []}})
+            return original(request)
+        self.account_http._transport = httpx.MockTransport(api)
+        for include, expected in ((False, "intent_match_missing"), (True, "intent_match_invalid")):
+            class IntentModel(FakeModel):
+                def ask(inner, task, data):
+                    result = super().ask(task, data)
+                    if task == "summarize" and include:
+                        result["intent_match"] = "true"
+                    return result
+            with self.subTest(include=include):
+                result = preview(self.browser, BINDING, IntentModel(), max_selected=1,
+                                 browse_intent={'id': 'task', 'version': 1, 'topic': '测试主题', 'source': 'owner'})["results"][0]
+                self.assertEqual(result["summary_diagnostic"]["failure_code"], expected)
+                self.assertEqual(result["summary_diagnostic"]["failure_step"], "intent_validation")
+                self.assertFalse(result["eligible_to_share"])
+                self.assertEqual(result["draft"], "")
+
+    def test_model_parse_failure_reaches_report_without_provider_text(self):
+        class FailedModel(FakeModel):
+            def ask(inner, task, data):
+                if task == "summarize":
+                    inner.usage.append({"task": task, "status": "error", "failure_code": "model_json_invalid"})
+                    raise BilibiliConnectorError("synthetic-private-provider-payload")
+                return super().ask(task, data)
+        report = preview(self.browser, BINDING, FailedModel())
+        result = report["results"][0]
+        self.assertEqual(result["summary_diagnostic"]["failure_code"], "model_json_invalid")
+        self.assertEqual(result["summary_diagnostic"]["failure_step"], "model_request")
+        self.assertFalse(result["eligible_to_share"])
+        self.assertEqual(result["draft"], "")
+        self.assertNotIn("synthetic-private", json.dumps(report))
+        self.assertNotIn("synthetic-private", self.browser.diagnostics.path.read_text(encoding="utf-8"))
 
     def test_subtitle_host_redirect_and_size_guards(self):
         for url in ("https://hdslb.com.evil.test/a", "http://i0.hdslb.com/a", "https://127.0.0.1/a",
@@ -311,6 +432,68 @@ class BrowseTests(unittest.TestCase):
         self.assertIn("本报告已撤回", content.splitlines()[2])
 
 
+class SummaryValidationTests(unittest.TestCase):
+    def setUp(self):
+        self.evidence = {"segments": [{"id": "S1", "text": "这是一段测试字幕"}],
+                         "frames": [{"id": "P1F1"}], "visuals_reviewed": True}
+        self.payload = {"content_alignment": "consistent", "alignment_reason": "主题相符",
+                        "worth_sharing": True, "why_share": "这段挺有意思", "viewing_impression": "有意思",
+                        "claims": [{"text": "介绍了测试主题", "segment_id": "S1", "quote": "这是一段测试字幕"}]}
+
+    def test_invalid_fields_have_precise_codes_without_relaxing_limits(self):
+        cases = [
+            ({"content_alignment": []}, "alignment_invalid"),
+            ({"alignment_reason": " "}, "alignment_reason_invalid"),
+            ({"viewing_impression": "字" * 101}, "impression_invalid"),
+            ({"worth_sharing": 1}, "worth_sharing_invalid"),
+            ({"why_share": "字" * 101}, "share_text_invalid"),
+            ({"claims": []}, "claims_count_invalid"),
+            ({"claims": [None]}, "claim_object_invalid"),
+            ({"claims": [{"text": "字" * 161}]}, "claim_text_invalid"),
+            ({"claims": [{"text": "说明", "segment_id": "S1", "quote": "短"}]}, "subtitle_quote_invalid"),
+            ({"claims": [{"text": "说明", "segment_id": "S2", "quote": "这是一段测试字幕"}]}, "subtitle_segment_unknown"),
+            ({"claims": [{"text": "说明", "segment_id": "S1", "quote": "未出现在字幕里"}]}, "subtitle_quote_mismatch"),
+            ({"claims": [{"text": "画面", "frame_ids": []}]}, "frame_refs_invalid"),
+            ({"claims": [{"text": "画面", "frame_ids": [{}]}]}, "frame_ref_unknown"),
+            ({"claims": [{"text": "画面", "frame_ids": ["P1F2"]}]}, "frame_ref_unknown"),
+            ({"claims": [{"text": "画面", "frame_ids": ["P1F1", "P1F1"]}]}, "frame_refs_duplicate"),
+            ({"claims": [{"text": "画面", "frame_ids": ["P1F1"], "segment_id": "S1"}]}, "claim_refs_mixed"),
+        ]
+        for patch, code in cases:
+            payload = deepcopy(self.payload)
+            payload.update(patch)
+            with self.subTest(code=code), self.assertRaises(SummaryValidationError) as caught:
+                validate_summary(payload, self.evidence)
+            self.assertEqual(caught.exception.code, code)
+            at_claim = code.startswith(("claim_", "frame_", "subtitle_")) and code != "claims_count_invalid"
+            self.assertEqual(caught.exception.claim_index, 1 if at_claim else None)
+        with self.assertRaises(SummaryValidationError) as caught:
+            validate_summary([], self.evidence)
+        self.assertEqual(caught.exception.code, "summary_payload_invalid")
+
+    def test_frame_evidence_and_review_are_required(self):
+        self.payload["claims"] = [{"text": "画面", "frame_ids": ["P1F1"]}]
+        self.assertTrue(validate_summary(self.payload, self.evidence)["worth_sharing"])
+        for patch, code in (({"frames": []}, "frame_evidence_missing"),
+                            ({"visuals_reviewed": False}, "frame_review_missing")):
+            evidence = {**self.evidence, **patch}
+            with self.subTest(code=code), self.assertRaises(SummaryValidationError) as caught:
+                validate_summary(self.payload, evidence)
+            self.assertEqual(caught.exception.code, code)
+
+    def test_normal_and_source_mismatch_rules_are_preserved(self):
+        self.assertTrue(validate_summary(self.payload, self.evidence)["worth_sharing"])
+        for alignment in ("uncertain", "mismatch"):
+            payload = {**self.payload, "content_alignment": alignment}
+            with self.assertRaises(SummaryValidationError) as caught:
+                validate_summary(payload, self.evidence)
+            self.assertEqual(caught.exception.code, "unsafe_alignment_output")
+            payload.update(worth_sharing=False, claims=[])
+            result = validate_summary(payload, self.evidence)
+            self.assertFalse(result["worth_sharing"])
+            self.assertEqual(result["claims"], [])
+
+
 class PersonaTests(unittest.TestCase):
     def model(self, finish="stop", content='{"decisions":[]}'):
         self.calls = []
@@ -333,9 +516,15 @@ class PersonaTests(unittest.TestCase):
         self.assertEqual(model.usage[0]["total_tokens"], 15)
 
     def test_truncation_and_invalid_json_are_rejected(self):
-        for finish, content in (("length", '{"decisions":[]}'), ("stop", "not json"), ("stop", "[]")):
-            with self.assertRaises(BilibiliConnectorError):
-                self.model(finish, content).ask("select", {})
+        for finish, content, code in (("length", '{"decisions":[]}', "model_finish_invalid"),
+                                      ("stop", "not json", "model_json_invalid"),
+                                      ("stop", "[]", "model_payload_invalid"),
+                                      ("stop", None, "model_content_invalid")):
+            model = self.model(finish, content)
+            with self.subTest(code=code), self.assertRaises(BilibiliConnectorError):
+                model.ask("select", {})
+            self.assertEqual(model.usage[0]["failure_code"], code)
+            self.assertEqual(model.usage[0]["status"], "error")
 
     def test_maximum_three_calls(self):
         model = self.model()
@@ -356,6 +545,8 @@ class PersonaTests(unittest.TestCase):
         self.assertEqual(len(model.usage), 1)
         self.assertIsNone(model.usage[0]["total_tokens"])
         self.assertEqual(model.usage[0]["status"], "error")
+        self.assertEqual(model.usage[0]["failure_code"], "model_request_failed")
+        self.assertNotIn("provider-private", json.dumps(model.usage))
 
     def test_standalone_cli_help_from_other_directory(self):
         script = Path(__file__).resolve().parents[1] / "scripts/bilibili_browse.py"

@@ -16,8 +16,7 @@ from .media_reliability import observe_tts_synthesis_safely
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
-INDEXTTS_ROOT = PROJECT_ROOT / "tts-validation" / "index-tts-main"
-INDEXTTS_PYTHON = INDEXTTS_ROOT / ".venv" / "Scripts" / "python.exe"
+PROJECT_PYTHON = PROJECT_ROOT / ".venv" / "Scripts" / "python.exe"
 TTS_SERVICE_SCRIPT = PROJECT_ROOT / "src" / "plugins" / "ai_chat" / "tts_service.py"
 TTS_SERVICE_STDOUT = PROJECT_ROOT / "logs" / "tts-service.out.log"
 TTS_SERVICE_STDERR = PROJECT_ROOT / "logs" / "tts-service.err.log"
@@ -146,7 +145,7 @@ LAST_REPLY_ACTIONS = (
     "播放",
 )
 
-VOICE_WORDS = ("语音", "声音", "念给我听", "说给我听", "读给我听")
+VOICE_WORDS = ("语音", "用声音", "声音说", "念给我听", "说给我听", "读给我听")
 SEMANTIC_ACTION_WORDS = (
     "说晚安",
     "晚安",
@@ -177,10 +176,25 @@ TTS_REFRESH_MARKERS = (
     "重抽",
 )
 
+_PARENTHETICAL_PATTERN = re.compile(r"[（(][^（）()]*[）)]")
+
+
+def _strip_parentheticals(text: str) -> str:
+    """Drop roleplay actions in parentheses so they cannot trigger voice intents."""
+    value = text
+    previous = None
+    while previous != value:
+        previous = value
+        value = _PARENTHETICAL_PATTERN.sub("", value)
+    return value.strip()
+
 
 def parse_voice_intent(text: str) -> VoiceIntent | None:
     normalized = text.strip()
     if not normalized:
+        return None
+    plain = _strip_parentheticals(normalized)
+    if not plain:
         return None
     refresh_cache = any(marker in normalized for marker in TTS_REFRESH_MARKERS)
 
@@ -201,17 +215,17 @@ def parse_voice_intent(text: str) -> VoiceIntent | None:
                     return VoiceIntent(VoiceIntentType.LAST_REPLY, refresh_cache=refresh_cache)
                 return VoiceIntent(VoiceIntentType.DIRECT_TEXT, text=direct_text, refresh_cache=refresh_cache)
 
-    if any(marker in normalized for marker in LAST_REPLY_MARKERS) and any(
-        action in normalized for action in LAST_REPLY_ACTIONS
+    if any(marker in plain for marker in LAST_REPLY_MARKERS) and any(
+        action in plain for action in LAST_REPLY_ACTIONS
     ):
         return VoiceIntent(VoiceIntentType.LAST_REPLY, refresh_cache=refresh_cache)
 
-    if any(marker in normalized.lower() for marker in VOICE_DISCUSSION_MARKERS):
+    if any(marker in plain.lower() for marker in VOICE_DISCUSSION_MARKERS):
         return None
 
-    has_voice_request = any(word in normalized for word in VOICE_WORDS)
-    has_semantic_action = any(word in normalized for word in SEMANTIC_ACTION_WORDS)
-    imperative_voice = normalized.startswith(("请用语音", "用语音", "用声音", "我想听你用语音", "我想听你用声音"))
+    has_voice_request = any(word in plain for word in VOICE_WORDS)
+    has_semantic_action = any(word in plain for word in SEMANTIC_ACTION_WORDS)
+    imperative_voice = plain.startswith(("请用语音", "用语音", "用声音", "我想听你用语音", "我想听你用声音"))
     if has_voice_request and (has_semantic_action or imperative_voice):
         return VoiceIntent(
             VoiceIntentType.SEMANTIC_REPLY,
@@ -276,11 +290,13 @@ def get_last_tts_candidate(*, scope_key: str = "legacy") -> TtsCandidate | None:
     return _last_tts_candidates.get(scope_key.strip() or "legacy")
 
 
-def adapt_speech_text(raw_text: str, *, light_stutter: bool = True, force_language: str = "") -> AdaptedSpeech:
+def adapt_speech_text(raw_text: str, *, light_stutter: bool = False, force_language: str = "") -> AdaptedSpeech:
     text = raw_text.strip()
     for pattern in ACTION_BRACKET_PATTERNS:
         text = pattern.sub("", text)
-    text = apply_reading_replacements(text)
+    # Keep role names and the owner's chosen wording.  The cloud voices have
+    # their own pronunciation model; replacing names with pronouns made the
+    # audio sound unlike the character.
     text = normalize_punctuation(text)
     if light_stutter:
         text = normalize_stutter_light(text)
@@ -290,12 +306,6 @@ def adapt_speech_text(raw_text: str, *, light_stutter: bool = True, force_langua
 
 
 def apply_reading_replacements(text: str) -> str:
-    replacements = {
-        "狗修金": "主人",
-        "爱可": "我",
-    }
-    for source, target in replacements.items():
-        text = text.replace(source, target)
     return text
 
 
@@ -344,16 +354,24 @@ def split_speech_segments(text: str) -> tuple[list[str], list[int]]:
         segments.extend(_split_long_segment(candidate, max_chars=70))
 
     clean_segments = [segment.strip() for segment in segments if segment.strip()]
-    pauses = [550 for _ in range(max(len(clean_segments) - 1, 0))]
+    # Do not insert artificial pauses.  Provider synthesis already contains
+    # punctuation timing, and fixed gaps made short particles detach.
+    pauses = [0 for _ in range(max(len(clean_segments) - 1, 0))]
     return clean_segments, pauses
 
 
 def _split_line_by_sentence(line: str) -> list[str]:
     result: list[str] = []
     current: list[str] = []
+    quote_stack: list[str] = []
+    pairs = {"「": "」", "『": "』", "“": "”"}
     for char in line:
         current.append(char)
-        if char in "。！？!?":
+        if char in pairs:
+            quote_stack.append(pairs[char])
+        elif quote_stack and char == quote_stack[-1]:
+            quote_stack.pop()
+        if char in "。！？!?" and not quote_stack:
             segment = "".join(current).strip()
             if segment:
                 result.append(segment)
@@ -399,7 +417,7 @@ def semantic_voice_user_text(original_text: str, semantic_goal: str, *, preserve
     return (
         "主人明确请求你用语音回复。\n"
         f"语义目标：{goal}\n"
-        "请直接生成要对主人说出口的中文内容，不要说明你将使用语音。"
+        "请直接生成要对主人说出口的内容；默认中文，引用的日语可保留原文，不要说明你将使用语音。"
     )
 
 
@@ -428,7 +446,7 @@ async def request_tts(
             "bypass_cache": refresh_cache,
             "trim_trailing_noise": trim_trailing_noise,
         }
-        async with httpx.AsyncClient(timeout=config.tts_timeout_seconds) as client:
+        async with httpx.AsyncClient(timeout=config.tts_timeout_seconds, trust_env=False) as client:
             response = await client.post(f"{config.tts_service_url.rstrip('/')}/tts", json=payload)
             response.raise_for_status()
             data = response.json()
@@ -484,7 +502,7 @@ async def ensure_tts_service(config: AiChatConfig) -> None:
 
 async def tts_service_is_healthy(config: AiChatConfig) -> bool:
     try:
-        async with httpx.AsyncClient(timeout=2) as client:
+        async with httpx.AsyncClient(timeout=2, trust_env=False) as client:
             response = await client.get(f"{config.tts_service_url.rstrip('/')}/health")
         if response.status_code != 200:
             return False
@@ -509,15 +527,15 @@ def tts_start_lock() -> asyncio.Lock:
 
 
 def start_local_tts_service() -> None:
-    if not INDEXTTS_PYTHON.exists():
-        raise FileNotFoundError(f"IndexTTS2 python was not found: {INDEXTTS_PYTHON}")
+    if not PROJECT_PYTHON.exists():
+        raise FileNotFoundError(f"project python was not found: {PROJECT_PYTHON}")
     if not TTS_SERVICE_SCRIPT.exists():
         raise FileNotFoundError(f"TTS service script was not found: {TTS_SERVICE_SCRIPT}")
 
     if sys.platform.startswith("win"):
         subprocess.Popen(
-            [str(INDEXTTS_PYTHON), str(TTS_SERVICE_SCRIPT)],
-            cwd=str(INDEXTTS_ROOT),
+            [str(PROJECT_PYTHON), str(TTS_SERVICE_SCRIPT)],
+            cwd=str(PROJECT_ROOT),
             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW,
             close_fds=False,
         )
@@ -528,8 +546,8 @@ def start_local_tts_service() -> None:
     stderr = TTS_SERVICE_STDERR.open("a", encoding="utf-8")
     try:
         subprocess.Popen(
-            [str(INDEXTTS_PYTHON), str(TTS_SERVICE_SCRIPT)],
-            cwd=str(INDEXTTS_ROOT),
+            [str(PROJECT_PYTHON), str(TTS_SERVICE_SCRIPT)],
+            cwd=str(PROJECT_ROOT),
             stdin=subprocess.DEVNULL,
             stdout=stdout,
             stderr=stderr,

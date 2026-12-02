@@ -168,6 +168,60 @@ class EncyclopediaDetailedDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(event["error_type"], "HTTPStatusError")
         self.assertNotIn("PRIVATE", json.dumps(execution.observation))
 
+    async def test_missing_collapsed_ability_sections_are_read_for_both_objects(self):
+        names = ["九条都", "新海天"]
+        def handler(request):
+            if request.url.path.endswith("api.php"):
+                name = request.url.params["titles"]
+                return httpx.Response(200, json={"query": {"pages": {"1": {
+                    "title": name, "extract": f"{name}的人物介绍。\n== 能力 ==\n工艺品所赐予的能力\n== 外部链接 ==\n官网",
+                }}}})
+            name = names[0] if "九条都" in request.url.path else names[1]
+            facts = ("夺取所有权，范围10m，需要了解目标的位置或概念。" if name == names[0] else "降低存在感，视线内单一个体，多目标效果减弱。") * 5
+            return httpx.Response(200, text=f'''<script>PRIVATE-SCRIPT</script><div class="mw-parser-output">
+                <div class="toc">PRIVATE-TOC</div><script>PRIVATE-INNER-SCRIPT</script><h2>能力</h2><p>工艺品所赐予的能力</p>
+                <table class="mw-collapsible mw-collapsed"><tr><td><p>{facts}</p>
+                <table><tr><td>嵌套的补充事实。</td></tr></table></td></tr></table>
+                <h2>外部链接</h2><p>官网</p></div><footer>PRIVATE-FOOTER</footer>''', headers={"content-type": "text/html"})
+        execution = await self.run_source(names, handler)
+        self.assertEqual(execution.observation["encyclopedia_status"], "found")
+        results = execution.evidence["results"]
+        self.assertEqual([page["term"] for page in results], names)
+        self.assertIn("范围10m", results[0]["content"])
+        self.assertIn("多目标效果减弱", results[1]["content"])
+        self.assertTrue(all(page["content_source"] == "extract_and_article" for page in results))
+        self.assertNotIn("PRIVATE", json.dumps(results))
+        run = self.logs.build_encyclopedia_turn_log(execution.observation, "aike", reply="回复")["query_runs"][0]
+        self.assertEqual([event["phase"] for event in run["requests"]], ["exact", "exact", "article", "article"])
+
+    async def test_article_failure_keeps_extract_and_does_not_follow_external_redirect(self):
+        seen = []
+        def handler(request):
+            seen.append(request.url.host)
+            if request.url.path.endswith("api.php"):
+                return httpx.Response(200, json={"query": {"pages": {"1": {
+                    "title": "人物", "extract": "人物基本身份。\n== 能力 ==\n通用说明",
+                }}}})
+            return httpx.Response(302, headers={"location": "https://private.invalid/secret"})
+        execution = await self.run_source(["人物"], handler)
+        self.assertEqual(execution.observation["encyclopedia_status"], "partial")
+        self.assertEqual(execution.evidence["results"][0]["content_warning"], "article_supplement_failed")
+        self.assertIn("人物基本身份", execution.evidence["results"][0]["content"])
+        self.assertEqual(seen, ["zh.moegirl.org.cn", "zh.moegirl.org.cn"])
+
+    async def test_html_without_article_is_not_presented_as_a_successful_supplement(self):
+        def handler(request):
+            if request.url.path.endswith("api.php"):
+                return httpx.Response(200, json={"query": {"pages": {"1": {
+                    "title": "人物", "extract": "人物基本身份。\n== 能力 ==\n通用说明",
+                }}}})
+            return httpx.Response(200, text="<html>暂时没有可读取的文章正文</html>")
+        execution = await self.run_source(["人物"], handler)
+        page = execution.evidence["results"][0]
+        self.assertEqual(page["content_warning"], "article_sections_unavailable")
+        self.assertNotIn("content_source", page)
+        self.assertEqual(page["content"], "人物基本身份。\n== 能力 ==\n通用说明")
+
     async def test_transport_failure_is_not_overwritten_by_connection_cleanup(self):
         async def handler(request):
             trace = request.extensions["trace"]
@@ -241,6 +295,41 @@ class EncyclopediaDetailedDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["model_requests"][0]["tool_calls"], 0)
         self.assertNotIn("PRIVATE", json.dumps(row))
         self.assertEqual(len(calls), 1)
+
+    async def test_sdk_connection_and_read_timeout_causes_survive_without_private_text(self):
+        from openai import APITimeoutError
+        fixture = self.fixture()
+        for kind in (httpx.ConnectTimeout, httpx.ReadTimeout, httpx.RemoteProtocolError):
+            requests = []
+            def handler(request):
+                requests.append(True)
+                raise kind("PRIVATE-URL-AND-PAYLOAD", request=request)
+            def client(**options):
+                return RealAsyncOpenAI(**options, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+            observation = {}
+            with self.subTest(kind=kind.__name__), patch.object(fixture.llm, "AsyncOpenAI", side_effect=client):
+                with self.assertRaises(Exception):
+                    await fixture.llm.ask_llm(fixture.config(), [], "PRIVATE-USER-MESSAGE", role_card_key="linyin",
+                                             allow_encyclopedia=False, max_retries=0, tool_observation=observation)
+            self.assertEqual(len(requests), 1)
+            row = self.logs.build_encyclopedia_turn_log(observation, "linyin", error=APITimeoutError(request=httpx.Request("POST", "https://private.invalid")))
+            metadata = row["model_requests"][0]
+            self.assertIn(kind.__name__, metadata["cause_types"])
+            self.assertEqual(metadata["request_timeout_ms"], 60000)
+            self.assertEqual(metadata["sdk_max_retries"], 0)
+            self.assertGreater(metadata["message_count"], 0)
+            self.assertGreater(metadata["input_text_chars"], 0)
+            self.assertNotIn("PRIVATE", json.dumps(row))
+
+    async def test_model_cause_metadata_uses_closed_whitelist_and_bounded_values(self):
+        result = self.diagnostics.sanitise_model_requests([{
+            "cause_types": ["ReadTimeout", "PRIVATE-SECRET"], "request_timeout_ms": 90000,
+            "sdk_max_retries": 2, "message_count": 8, "input_text_chars": 12345,
+            "request_body": "PRIVATE-BODY", "cause_message": "PRIVATE-ERROR",
+        }])[0]
+        self.assertEqual(result["cause_types"], ["ReadTimeout", "unknown"])
+        self.assertEqual(result["sdk_max_retries"], 2)
+        self.assertNotIn("PRIVATE", json.dumps(result))
 
     async def test_planner_cancelled_by_budget_is_not_reported_as_declining_lookup(self):
         fixture = self.fixture()

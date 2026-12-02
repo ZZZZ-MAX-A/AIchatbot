@@ -182,6 +182,7 @@ class VoiceZoneEvidence:
     service_is_loopback: bool | None = None
     service_reachable: bool | None = None
     language: str = ""
+    provider: str = ""
     recent_candidate_present: bool = False
     recent_generation_observation_present: bool = False
     recent_send_observation_present: bool = False
@@ -464,14 +465,16 @@ def evaluate_voice_zone(evidence: VoiceZoneEvidence) -> DiagnosticZoneStatus:
         return _zone(ZONE_VOICE, STATUS_UNKNOWN, "语音已开启，但本地服务状态未确认。")
     if not evidence.service_ok:
         return _zone(ZONE_VOICE, STATUS_DEGRADED, "语音已开启，但 TTS 服务不可用。")
+    if evidence.provider == "aliyun_bailian":
+        return _zone(ZONE_VOICE, STATUS_NORMAL, "云端语音转接服务在线，生成能力以实际调用为准。")
     if evidence.model_loaded is False:
         return _zone(
             ZONE_VOICE,
             STATUS_NORMAL,
-            "TTS 服务在线，IndexTTS2 等待首次生成时按需加载。",
+            "TTS 服务在线，云端语音模型 等待首次生成时按需加载。",
         )
     if evidence.model_loaded is None:
-        return _zone(ZONE_VOICE, STATUS_UNKNOWN, "TTS 服务在线，但模型加载状态无法确认。")
+        return _zone(ZONE_VOICE, STATUS_UNKNOWN, "TTS 服务在线，但云端线路状态无法确认。")
     return _zone(ZONE_VOICE, STATUS_NORMAL, "TTS 服务在线。")
 
 
@@ -479,7 +482,7 @@ def voice_runtime_status_label(evidence: VoiceZoneEvidence) -> str:
     zone = evaluate_voice_zone(evidence)
     if zone.status == STATUS_NORMAL and (
         (evidence.service_reachable is False and evidence.auto_start_enabled)
-        or (evidence.service_ok is True and evidence.model_loaded is False)
+        or (evidence.service_ok is True and evidence.model_loaded is False and evidence.provider != "aliyun_bailian")
     ):
         return "按需待机"
     return STATUS_LABELS[zone.status]
@@ -810,10 +813,10 @@ def _voice_detail_judgment(
         ),
         VOICE_LAYER_STARTUP: (
             "TTS 当前未运行，但按需冷启动已开启，处于按设计待机状态；"
-            "本次没有触发冷启动，因此启动、模型加载和端到端能力仍未验证。"
+            "本次没有触发冷启动，因此启动、云端线路和端到端能力仍未验证。"
             if evidence.service_reachable is False
-            else "TTS 服务在线，IndexTTS2 等待首次生成时按需加载；"
-            "本次没有触发模型加载或真实生成。"
+            else "TTS 服务在线，云端语音模型 等待首次生成时按需加载；"
+            "本次没有触发云端线路或真实生成。"
         ),
         VOICE_LAYER_ENDPOINT: (
             "TTS 地址不是本机 loopback，本次按安全边界未主动访问服务。"
@@ -822,7 +825,7 @@ def _voice_detail_judgment(
             "当前证据停在服务层；本次不启动、重启或修复 TTS 服务。"
         ),
         VOICE_LAYER_MODEL: (
-            "TTS 服务已可访问，但 IndexTTS2 加载状态尚未通过；本次不加载或下载模型。"
+            "TTS 服务已可访问，但 云端语音模型 加载状态尚未通过；本次不加载或下载模型。"
         ),
         VOICE_LAYER_OBSERVATION: (
             "配置、服务和模型状态未显示硬错误，但缺少最近生成或发送证据；"
@@ -854,7 +857,7 @@ def format_voice_diagnostics_report(
         if evidence.service_is_loopback is False:
             lines.append("- TTS 地址：非本机地址，本次未主动访问。")
             lines.append(
-                "- 后续状态：按安全边界未验证健康接口、IndexTTS2、语言和运行观测。"
+                "- 后续状态：按安全边界未验证健康接口、云端语音模型、语言和运行观测。"
             )
         elif evidence.service_is_loopback:
             lines.append("- TTS 地址：本机 loopback。")
@@ -879,12 +882,14 @@ def format_voice_diagnostics_report(
             lines.append("- 健康接口：未继续检查（服务可达性未确认）。")
 
     if evidence.enabled and evidence.service_ok:
-        if evidence.model_loaded is True:
-            lines.append("- IndexTTS2：已加载。")
+        if evidence.provider == "aliyun_bailian":
+            lines.append("- 云端语音：阿里云转接服务已就绪，无本地模型和显存占用；健康检查不进行付费合成。")
+        elif evidence.model_loaded is True:
+            lines.append("- 云端语音模型：已加载。")
         elif evidence.model_loaded is False:
-            lines.append("- IndexTTS2：未加载，等待首次生成时按需加载。")
+            lines.append("- 云端语音模型：未加载，等待首次生成时按需加载。")
         else:
-            lines.append("- IndexTTS2：状态无法确认。")
+            lines.append("- 云端语音模型：状态无法确认。")
         lines.append(f"- 语言：{evidence.language or '未知'}。")
     elif evidence.enabled and evidence.service_is_loopback:
         reason = (
@@ -896,7 +901,7 @@ def format_voice_diagnostics_report(
             if evidence.service_reachable is True
             else "服务可达性未确认"
         )
-        lines.append(f"- IndexTTS2：未继续判断（{reason}）。")
+        lines.append(f"- 云端语音模型：未继续判断（{reason}）。")
         lines.append(f"- 语言：未继续判断（{reason}）。")
 
     show_passive_observations = bool(
@@ -978,9 +983,9 @@ def build_voice_diagnostics_report(
         fault_layer = VOICE_LAYER_STARTUP
     elif evidence.service_ok is None or not evidence.service_ok:
         fault_layer = VOICE_LAYER_SERVICE
-    elif evidence.model_loaded is False:
+    elif evidence.model_loaded is False and evidence.provider != "aliyun_bailian":
         fault_layer = VOICE_LAYER_STARTUP
-    elif evidence.model_loaded is None:
+    elif evidence.model_loaded is None and evidence.provider != "aliyun_bailian":
         fault_layer = VOICE_LAYER_MODEL
     elif not evidence.recent_send_observation_present:
         fault_layer = VOICE_LAYER_OBSERVATION

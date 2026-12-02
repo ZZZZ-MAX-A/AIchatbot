@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import redirect_stdout, redirect_stderr
+from datetime import datetime, timezone, timedelta
 import io
 import os
 from pathlib import Path
@@ -107,6 +108,101 @@ class CombinedControlsTests(unittest.TestCase):
                     if process.poll() is None:
                         process.terminate()
                         process.communicate(timeout=5)
+
+
+class ReadableBrowseStatusTests(unittest.TestCase):
+    def setUp(self):
+        self.now = datetime(2026, 10, 24, 22, 50, tzinfo=timezone(timedelta(hours=8))).timestamp()
+        self.state = {
+            "running": True, "phase": "waiting", "checked_at": self.now, "send_enabled": True,
+            "next_due": self.now + 2700, "last_completed_at": self.now - 3600,
+            "last_result": "ok", "last_delivery": "sent", "log_path": "synthetic-browse.log",
+            "today": {"rounds": 1, "attempts": 6, "failed_rounds": 5},
+            "policy": {"min_interval_minutes": 45, "max_interval_minutes": 45,
+                       "max_rounds_per_day": 6, "quiet_start_hour": 0, "quiet_end_hour": 9,
+                       "error_backoff_minutes": 30},
+            "share_quota": {"used_today": 1, "daily_limit": 3, "remaining_today": 2,
+                            "cooldown_remaining_seconds": 0},
+        }
+
+    def render(self):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            controls.show_status(self.state)
+        return output.getvalue()
+
+    def test_success_limit_overrides_generic_waiting_phase(self):
+        self.state["today"]["rounds"] = 6
+        self.state["next_due"] += 86400
+        output = self.render()
+        self.assertIn("今日浏览轮次已用完", output)
+        self.assertIn("今日成功浏览：6 / 6，剩余 0 轮", output)
+        self.assertIn("当前没有分享冷却", output)
+        self.assertIn("已向主人提交视频分享", output)
+
+    def test_failed_attempts_do_not_display_as_successful_round_cap(self):
+        output = self.render()
+        self.assertIn("今日成功浏览：1 / 6，剩余 5 轮", output)
+        self.assertIn("失败 / 中断：5 轮（不占成功额度）", output)
+        self.assertIn("正常等待下一轮", output)
+        self.assertIn("约 45 分钟后", output)
+
+    def test_cooldown_is_separate_from_browsing_and_actual_no_share_reason(self):
+        self.state["share_quota"]["cooldown_remaining_seconds"] = 3600
+        self.state["last_delivery"] = "cooldown"
+        output = self.render()
+        self.assertIn("正常等待下一轮浏览", output)
+        self.assertIn("冷却中，还需约 1 小时", output)
+        self.assertIn("有可分享视频，但两小时分享间隔未到", output)
+
+    def test_no_suitable_video_is_not_reported_as_failure(self):
+        self.state["last_delivery"] = "no_eligible_video"
+        self.state["last_browse_counts"] = {"candidates": 6, "processed": 1, "understood": 1, "eligible": 0}
+        output = self.render()
+        self.assertIn("本轮没有可发送的视频", output)
+        self.assertIn("成功理解 1 条；可分享 0 条", output)
+        self.assertNotIn("上轮异常", output)
+
+    def test_error_wait_includes_last_failure_and_log_path(self):
+        self.state["last_result"] = "error"
+        self.state["last_delivery"] = "no_eligible_video"
+        output = self.render()
+        self.assertIn("上轮异常", output)
+        self.assertIn("模型处理或内容校验异常", output)
+        self.assertIn("synthetic-browse.log", output)
+        self.assertNotIn("本轮没有可发送的视频", output)
+
+    def test_quiet_stopped_browsing_and_overdue_are_distinct(self):
+        self.state["checked_at"] = datetime(2026, 10, 25, 1, tzinfo=controls.BEIJING).timestamp()
+        self.assertIn("处于夜间休息时段", self.render())
+        self.state["running"] = False
+        self.assertIn("后台已停止，不会继续浏览", self.render())
+        self.state.update(running=True, phase="browsing")
+        self.assertIn("正在执行本轮浏览", self.render())
+        self.state.update(phase="waiting", checked_at=self.now, next_due=self.now - 180)
+        self.assertIn("已超过计划时间 2 分钟", self.render())
+
+    def test_recent_delivery_attribution_handles_iso_second_truncation_and_legacy_unknown(self):
+        completed = self.now - 3600 + 0.8
+        self.state.update(last_round_id="latest", last_completed_at=datetime.fromtimestamp(completed, controls.BEIJING).isoformat(timespec="seconds"),
+            recent_rounds=[
+                {"id": "latest", "started": completed - 20, "completed": completed, "status": "ok"},
+                {"id": "older", "started": completed - 200, "completed": completed - 180, "status": "ok"},
+                {"id": "known", "started": completed - 400, "completed": completed - 380,
+                 "status": "ok", "delivery_status": "no_eligible_video"},
+            ])
+        history = self.render().split("最近几轮", 1)[1]
+        self.assertIn("已向主人提交视频分享", history)
+        self.assertIn("该轮详细分享结果未记录", history)
+        self.assertIn("本轮没有可发送的视频", history)
+
+    def test_missing_quota_and_history_are_reported_without_hiding_status(self):
+        self.state.pop("share_quota")
+        self.state["recent_rounds_status"] = "unavailable"
+        output = self.render()
+        self.assertIn("当前无法确认", output)
+        self.assertIn("历史读取失败", output)
+        self.assertIn("自动浏览：运行中", output)
 
 
 @unittest.skipUnless(os.name == 'nt', 'Windows launcher behavior')

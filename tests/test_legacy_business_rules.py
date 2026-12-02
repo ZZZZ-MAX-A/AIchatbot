@@ -16,6 +16,7 @@ class AccessRuleTests(unittest.TestCase):
         cls.access = cls.modules["access"]
         cls.access_store = cls.modules["access_store"]
         cls.events = cls.modules["events"]
+        cls.rate_limit = cls.modules["rate_limit"]
 
     def make_config(self, **overrides):
         values = {
@@ -346,6 +347,30 @@ class NotificationAndRateLimitTests(unittest.TestCase):
         self.assertEqual(wait, 0)
         self.assertFalse(repeated)
         self.assertGreaterEqual(repeated_wait, 1)
+
+    def test_failed_operation_can_release_reserved_rate_limit_and_success_commits_at_end(self):
+        with patch.object(self.rate_limit.time, "monotonic", side_effect=[100.0, 102.0, 105.0, 105.0]):
+            allowed, wait, reservation = self.rate_limit.reserve_rate_limit("voice", 20)
+            self.assertTrue(allowed)
+            self.assertEqual(wait, 0)
+            self.assertEqual(self.rate_limit.rate_limit_remaining("voice", 20), 0)
+            self.rate_limit.release_rate_limit(reservation)
+            self.assertEqual(self.rate_limit.rate_limit_remaining("voice", 20), 0)
+            allowed, _, reservation = self.rate_limit.reserve_rate_limit("voice", 20)
+            self.assertTrue(allowed)
+            self.rate_limit.commit_rate_limit(reservation)
+            self.assertEqual(self.rate_limit.rate_limit_remaining("voice", 20), 20)
+
+    def test_rate_limit_release_does_not_clear_a_newer_reservation(self):
+        with patch.object(self.rate_limit.time, "monotonic", side_effect=[1.0, 22.0, 23.0, 23.0]):
+            _, _, older = self.rate_limit.reserve_rate_limit("voice-race", 20)
+            self.rate_limit.release_rate_limit(older)
+            _, _, newer = self.rate_limit.reserve_rate_limit("voice-race", 20)
+            self.rate_limit.release_rate_limit(older)
+            self.assertFalse(self.rate_limit.reserve_rate_limit("voice-race", 20)[0])
+            self.rate_limit.commit_rate_limit(newer)
+            self.assertEqual(self.rate_limit.rate_limit_remaining("voice-race", 20), 20)
+            self.rate_limit.release_rate_limit(newer)
 
     def test_check_rate_limits_updates_all_keys_atomically(self):
         allowed, wait = self.rate_limit.check_rate_limits([("global", 10), ("user", 10)])

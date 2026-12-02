@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from copy import deepcopy
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 import re
 import time
 
@@ -67,7 +68,120 @@ MOEGIRL_MAX_SEARCH_RESULTS = 5
 MOEGIRL_MAX_EVIDENCE = 6
 MOEGIRL_MAX_CONTENT_CHARS = 6000
 MOEGIRL_MAX_TOTAL_CONTENT_CHARS = 8000
+MOEGIRL_MAX_HTML_BYTES = 1_500_000
 _PRIVATE_QUERY = re.compile(r"\d{8,}|\S+@\S+|https?://|(?:密码|密钥|token|api[_ -]?key)\s*[:：=]", re.I)
+_SECTION = re.compile(r"^\s*(={2,6})\s*([^=\n]+?)\s*\1\s*$", re.M)
+
+
+def _short_sections(content: str) -> list[str]:
+    """Extracts omits tables, including the site's collapsed spoiler tables."""
+    headings = list(_SECTION.finditer(content))
+    return [match[2].strip() for index, match in enumerate(headings)
+            if len(content[match.end():headings[index + 1].start() if index + 1 < len(headings) else len(content)].strip()) < 80
+            and not re.search(r"注释|外部链接|截图|画廊|参考|目录", match[2])]
+
+
+class _ArticleSections(HTMLParser):
+    """Read article text including collapsed tables, without scripts or UI."""
+
+    _VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+    _BLOCK = {"p", "div", "li", "tr", "td", "th", "br", "dd", "dt"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.stack = []
+        self.root_depth = None
+        self.skip_depth = None
+        self.heading = None
+        self.heading_parts = []
+        self.section = ""
+        self.sections = {}
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        classes = set(attrs.get("class", "").split())
+        if tag not in self._VOID:
+            self.stack.append(tag)
+        if self.root_depth is None and "mw-parser-output" in classes:
+            self.root_depth = len(self.stack)
+        if self.root_depth is None or self.skip_depth is not None:
+            return
+        if tag in {"script", "style", "noscript", "figure", "sup", "rt", "del"} or classes & {
+            "infoBox", "infobox", "navbox", "toc", "mw-editsection", "references", "noprint", "template-ruby-hidden",
+        }:
+            if tag not in self._VOID:
+                self.skip_depth = len(self.stack)
+            return
+        if re.fullmatch(r"h[2-6]", tag):
+            self.heading = tag
+            self.heading_parts = []
+        elif tag in self._BLOCK:
+            self._append("\n")
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        if tag not in self._VOID:
+            self.handle_endtag(tag)
+
+    def handle_endtag(self, tag):
+        if tag not in self.stack:
+            return
+        depth = len(self.stack) - self.stack[::-1].index(tag)
+        if self.skip_depth is not None and depth <= self.skip_depth:
+            self.skip_depth = None
+        elif self.root_depth is not None and self.skip_depth is None:
+            if self.heading == tag:
+                self.section = "".join(self.heading_parts).strip()
+                self.sections.setdefault(self.section, [])
+                self.heading = None
+            elif tag in self._BLOCK:
+                self._append("\n")
+        if self.root_depth is not None and depth <= self.root_depth:
+            self.root_depth = None
+        del self.stack[depth - 1:]
+
+    def _append(self, text):
+        if self.heading:
+            self.heading_parts.append(text)
+        elif self.section:
+            self.sections.setdefault(self.section, []).append(text)
+
+    def handle_data(self, data):
+        if self.root_depth is not None and self.skip_depth is None:
+            self._append(data)
+
+
+async def _supplement_sections(client, item: dict, *, candidate_index: int) -> None:
+    missing = _short_sections(str(item["content"]))
+    if not missing:
+        return
+    with capture_source_request("article", candidate_index) as event:
+        # Reconstruct the fixed-host URL; never follow a page-supplied URL or redirect.
+        response = await client.get(_page_url(str(item["title"])), follow_redirects=False)
+        event.update(http_status=response.status_code, response_bytes=len(response.content), content_type="html")
+        response.raise_for_status()
+        if len(response.content) > MOEGIRL_MAX_HTML_BYTES:
+            raise ValueError("encyclopedia article exceeds size limit")
+        parser = _ArticleSections()
+        parser.feed(response.text)
+        additions = []
+        for heading in missing:
+            body = "".join(parser.sections.get(heading, [])).strip()
+            body = re.sub(r"[ \t]+", " ", body)
+            body = re.sub(r"\n\s*\n+", "\n", body)
+            if len(body) >= 80:
+                additions.append(f"== {heading}（网页表格补全，可能含剧透） ==\n{body}")
+        event["usable_pages"] = int(bool(additions))
+        if additions:
+            # Keep short recovered sections from being cut off by long tables.
+            additions.sort(key=len)
+            # Put recovered facts before the original text so downstream budgets preserve them.
+            original = str(item["content"])
+            item["content"] = (original[:240] + "\n[以下为同一词条网页中摘要接口遗漏的章节]\n"
+                               + "\n".join(additions) + "\n[原摘要]\n" + original)[:MOEGIRL_MAX_CONTENT_CHARS]
+            item["content_source"] = "extract_and_article"
+        else:
+            item["content_warning"] = "article_sections_unavailable"
 
 
 def _normalise_tool_terms(arguments: dict[str, object]) -> list[str]:
@@ -272,6 +386,13 @@ async def _lookup_unknown_slang(arguments: dict[str, object]) -> dict[str, objec
                         evidence.append(pages[0])
                         if current_query() is not None:
                             current_query()["evidence_collected"] = len(evidence)
+            for item in evidence:
+                try:
+                    await _supplement_sections(client, item, candidate_index=terms.index(item["term"]) + 1)
+                except (httpx.HTTPError, ValueError, RuntimeError) as exc:
+                    # Preserve the original extract if the additional article read fails.
+                    source_errors.append(type(exc).__name__)
+                    item["content_warning"] = "article_supplement_failed"
     except (httpx.HTTPError, ValueError, RuntimeError) as exc:
         source_errors.append(type(exc).__name__)
 

@@ -117,7 +117,7 @@ def _fit_daily_note(note: dict | None, budget: int, now: datetime) -> dict | Non
 
     def entry(chars):
         return {"date": note["day"], "verified_videos": note["verified_videos"],
-                "basis": "今日已核对的字幕阅读经历，不是私信，不证明看过画面或已分享；可在相关话题中自然提及。",
+                "basis": "今日有依据的视频阅读/抽帧经历，不是私信，不证明完整看完、听过音频或已分享；具体是否看到画面以小记记录为准，可在相关话题中自然提及。",
                 "text": original[:chars],
                 "truncated": chars < len(original) or note["shown_videos"] < note["verified_videos"]}
 
@@ -150,7 +150,7 @@ def build_background(snapshot: HistorySnapshot, config, history: list[dict], que
     header = BACKGROUND_RULE
     if daily_note and daily_note.get("day") == now.astimezone(BEIJING).date().isoformat() and daily_note.get("text"):
         header = (BACKGROUND_RULE.rstrip("\n")
-                  + "viewing_today是今日字幕阅读小记，允许在相关话题中自然提及自己的感想；"
+                  + "viewing_today是今日字幕阅读/抽帧小记，允许在相关话题中自然提及自己的感想；"
                     "不代表已发私信、已和主人讨论或看过画面。\n")
     overhead = estimate_tokens(header + _json({"recent": [], "recalled": []})) + 4
     available = max(0, limit - overhead)

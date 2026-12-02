@@ -158,6 +158,31 @@ class DailyNoteTests(unittest.TestCase):
             with self.assertRaises(BilibiliConnectorError):
                 validate_summary(summary, sample["results"][0]["evidence"])
 
+    def test_daily_note_carries_audio_read_range_and_asr_caveat(self):
+        sample = report()
+        evidence = sample["results"][0]["evidence"]
+        evidence.update(basis="speech", speech_transcribed=True, audio_reviewed=False,
+                        full_video_understanding=False, partial=True, provenance_version=4,
+                        video_identity={"bvid": BV, "aid": 123},
+                        pages=[{"page": 1, "cid": 456, "duration": 90, "status": "available",
+                                "identity_verified": True, "truncated": False}])
+        evidence["segments"] = [{"id": "A1", "page": 1, "start": 1., "end": 4.,
+                                    "text": "合成语音证据", "source": "audio_asr"}]
+        evidence["audio_capture"] = [{"page": 1, "cid": 456, "bvid": BV, "aid": 123,
+            "identity_verified": True, "source": "audio_asr", "model": "SenseVoiceSmall INT8",
+            "duration": 90, "start": 0., "end": 45., "partial": True, "truncated": False,
+            "sha256": "a" * 64, "timing_basis": "audio_windows_not_word_alignment",
+            "status": "available"}]
+        evidence["characters"] = len(evidence["segments"][0]["text"])
+        sample["results"][0]["summary"]["claims"] = [
+            {"text": "合成语音证据", "segment_id": "A1", "quote": "合成语音证据"}]
+        self.store.update(self.scope, sample, now=NOW)
+        note = self.read()
+        self.assertTrue(note["items"][0]["speech_transcribed"])
+        self.assertEqual(note["items"][0]["audio_ranges"], [{"page": 1, "start": 0., "end": 45.}])
+        self.assertIn("语音转写范围：第1P 0–45秒", note["text"])
+        self.assertIn("可能有误", note["text"])
+
     def test_local_short_note_is_bounded_when_today_has_many_reviews(self):
         for n in range(12):
             sample = report(f"BV{n:010d}")

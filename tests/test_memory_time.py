@@ -202,7 +202,7 @@ class MemoryTimelineStorageTests(unittest.TestCase):
         self.append("user", "过去", at=OLD)
         self.append("assistant", "现在", at=RECENT)
         config = SimpleNamespace(enable_auto_summary_compression=True, summary_keep_recent_messages=0,
-                                 summary_min_source_messages=0, bot_owner_qq="1")
+                                 summary_min_source_messages=0, summary_batch_messages=80, bot_owner_qq="1")
         summarize = AsyncMock(return_value=SimpleNamespace(succeeded=True, summary="压缩摘要"))
         with patch.object(self.compressor, "summarize_messages_with_detail", new=summarize):
             result = asyncio.run(self.compressor.compress_session(config, "private:1", force=True))
@@ -215,12 +215,82 @@ class MemoryTimelineStorageTests(unittest.TestCase):
     def test_failed_compression_keeps_original_time_and_messages(self):
         self.append("user", "保留")
         config = SimpleNamespace(enable_auto_summary_compression=True, summary_keep_recent_messages=0,
-                                 summary_min_source_messages=0, bot_owner_qq="1")
+                                 summary_min_source_messages=0, summary_batch_messages=80, bot_owner_qq="1")
         with patch.object(self.compressor, "summarize_messages_with_detail", new=AsyncMock(
                 return_value=SimpleNamespace(succeeded=False, failure_detail="timeout"))):
             result = asyncio.run(self.compressor.compress_session(config, "private:1", force=True))
         self.assertFalse(result.compressed)
         self.assertEqual(self.rows()[0]["occurred_at"], OLD)
+
+    def manual_compression_config(self):
+        return SimpleNamespace(
+            enable_memory_compression=False, max_stored_messages_per_session=120,
+            summary_keep_recent_messages=40, summary_min_source_messages=40,
+            summary_batch_messages=80, bot_owner_qq="1",
+        )
+
+    def test_manual_compression_preserves_recent_rows_and_uses_only_one_batch(self):
+        for index in range(202):
+            self.append("user", f"消息{index}", at=RECENT if index >= 162 else OLD)
+        self.append("user", "其他会话", key="private:other")
+        before = [dict(row) for row in self.rows()]
+        summarize = AsyncMock(return_value=SimpleNamespace(succeeded=True, summary="一批旧消息摘要"))
+        with patch.object(self.compressor, "summarize_messages_with_detail", new=summarize):
+            result = asyncio.run(self.compressor.compress_session(
+                self.manual_compression_config(), "private:1", force=True))
+        self.assertTrue(result.compressed)
+        self.assertEqual(result.source_message_count, 80)
+        self.assertEqual([dict(row) for row in self.rows()], before[80:])
+        summary = self.summaries.get_session_summary(result.summary_id)
+        self.assertEqual((summary.message_start_id, summary.message_end_id), (1, 80))
+        self.assertEqual((summary.source_start_at, summary.source_end_at), (OLD, OLD))
+        summarize.assert_awaited_once()
+        self.assertNotIn("消息80\n", summarize.call_args.args[1])
+
+    def test_manual_compression_with_52_rows_does_not_call_model_or_change_memory(self):
+        for index in range(52):
+            self.append("user", f"消息{index}")
+        before = [dict(row) for row in self.rows()]
+        summarize = AsyncMock(side_effect=AssertionError("insufficient old messages must not call model"))
+        with patch.object(self.compressor, "summarize_messages_with_detail", new=summarize):
+            result = asyncio.run(self.compressor.compress_session(
+                self.manual_compression_config(), "private:1", force=True))
+        self.assertFalse(result.compressed)
+        self.assertEqual(result.source_message_count, 12)
+        self.assertIn("40", result.reason)
+        summarize.assert_not_awaited()
+        self.assertEqual([dict(row) for row in self.rows()], before)
+        self.assertEqual(self.summaries.summary_stats("private:1")["summary_count"], 0)
+
+    def test_failed_manual_batch_can_be_retried_without_losing_recent_or_prior_memory(self):
+        for index in range(92):
+            self.append("user", f"消息{index}", at=OLD if index < 52 else RECENT)
+        prior_summary_id = self.add_summary(1, 2)
+        self.gap_scene_summaries.upsert_gap_scene_summary("private:1", 1, "原有状态卡", 1, 52, 52)
+        before = [dict(row) for row in self.rows()]
+        prior_summary = self.summaries.get_session_summary(prior_summary_id)
+        prior_card = self.gap_scene_summaries.get_gap_scene_summary("private:1", 1)
+        summarize = AsyncMock(side_effect=[
+            SimpleNamespace(succeeded=False, failure_detail="ReadTimeout"),
+            SimpleNamespace(succeeded=True, summary="重试成功的旧消息摘要"),
+        ])
+        with patch.object(self.compressor, "summarize_messages_with_detail", new=summarize):
+            failed = asyncio.run(self.compressor.compress_session(
+                self.manual_compression_config(), "private:1", force=True))
+            self.assertFalse(failed.compressed)
+            self.assertEqual([dict(row) for row in self.rows()], before)
+            self.assertEqual(self.summaries.get_session_summary(prior_summary_id), prior_summary)
+            self.assertEqual(self.gap_scene_summaries.get_gap_scene_summary("private:1", 1), prior_card)
+            retried = asyncio.run(self.compressor.compress_session(
+                self.manual_compression_config(), "private:1", force=True))
+        self.assertTrue(retried.compressed)
+        self.assertEqual(retried.source_message_count, 52)
+        self.assertEqual([dict(row) for row in self.rows()], before[52:])
+        self.assertEqual(self.summaries.get_session_summary(prior_summary_id), prior_summary)
+        self.assertEqual(summarize.await_args_list[0], summarize.await_args_list[1])
+        summary = self.summaries.get_session_summary(retried.summary_id)
+        self.assertEqual((summary.message_start_id, summary.message_end_id), (1, 52))
+        self.assertEqual((summary.source_start_at, summary.source_end_at), (OLD, OLD))
 
     def test_live_card_generation_update_and_source_times_are_separate(self):
         self.append("user", "first", at=OLD)
@@ -300,6 +370,7 @@ class MemoryTimelineStorageTests(unittest.TestCase):
             "MemoryPersistState": graph.MemoryPersistState, "MemoryPersistGraphRunner": graph.MemoryPersistGraphRunner,
             "stored_user_content": lambda event, text: text, "append_message": self.memory.append_message,
             "event_message_time": self.times.event_message_time,
+            "is_unusable_reply": lambda text: False,
         })
         event = SimpleNamespace(time=NOW.timestamp(), message_type="private")
         asyncio.run(ns["run_memory_persist_graph"]("private:1", event,
@@ -322,6 +393,51 @@ class MemoryTimelineStorageTests(unittest.TestCase):
 
 
 class MemoryTimeRuntimeTests(unittest.TestCase):
+    def test_manual_and_automatic_compression_share_lock_and_persona_scope(self):
+        ensure_ai_chat_packages()
+        database = load_module("src.plugins.ai_chat.database", AI_CHAT_ROOT / "database.py")
+        graph = load_module("src.plugins.ai_chat.graph.memory", AI_CHAT_ROOT / "graph" / "memory.py")
+        for persona in ("aike", "linyin"):
+            with self.subTest(persona=persona):
+                key = f"persona:{persona}:private:1"
+                path = Path(tempfile.gettempdir()) / f"manual-compression-{persona}.db"
+                scope = SimpleNamespace(configuration_error="", runtime_session_key=key,
+                                        routing_v2_active=True, memory_v2_active=True, persona_id=persona)
+
+                async def check():
+                    lock = asyncio.Lock()
+
+                    async def compress(config, session_key, force=False):
+                        self.assertTrue(lock.locked())
+                        self.assertEqual(session_key, key)
+                        self.assertEqual(database.current_database_path(), path)
+                        return SimpleNamespace(compressed=False, summary_id=None, notify_owner=False)
+
+                    compressor = AsyncMock(side_effect=compress)
+                    namespace = plugin_functions({"run_memory_admin_graph", "run_auto_compression"}, {
+                        "conversation_scope": lambda event: scope, "config": SimpleNamespace(),
+                        "resolve_memory_session_scope": lambda config, session_key: scope,
+                        "persona_memory_database_scope": lambda persona: database.database_path_scope(path),
+                        "MemoryAdminAction": graph.MemoryAdminAction, "MemoryAdminState": graph.MemoryAdminState,
+                        "MemoryAdminGraphRunner": graph.MemoryAdminGraphRunner,
+                        "session_lock": lambda session_key: lock, "compress_session": compressor,
+                        "compression_result_message": lambda result: "未压缩：可压缩旧消息不足",
+                    })
+                    await lock.acquire()
+                    manual = asyncio.create_task(namespace["run_memory_admin_graph"](
+                        object(), graph.MemoryAdminAction.COMPRESS_SESSION))
+                    automatic = asyncio.create_task(namespace["run_auto_compression"](key, object()))
+                    await asyncio.sleep(0)
+                    compressor.assert_not_awaited()
+                    lock.release()
+                    execution, _ = await asyncio.gather(manual, automatic)
+                    self.assertEqual(execution.result.error, "")
+                    self.assertEqual(compressor.await_count, 2)
+                    self.assertEqual([call.kwargs.get("force", False) for call in compressor.await_args_list],
+                                     [True, False])
+
+                asyncio.run(check())
+
     def test_voice_receipt_is_carried_through_persistence_and_failures_have_no_receipt(self):
         ensure_ai_chat_packages()
         contracts = load_module("src.plugins.ai_chat.chat_contracts", AI_CHAT_ROOT / "chat_contracts.py")
@@ -339,6 +455,9 @@ class MemoryTimeRuntimeTests(unittest.TestCase):
             "build_chat_turn": lambda user, answer: contracts.ChatTurn(user, answer),
             "ephemeral_persona_history": history, "event_message_time": times.event_message_time,
             "record_chat_message_delivery": delivery, "update_chat_commit": Mock(), "should_count_private_trial": lambda event: False,
+            "record_chat_reply_for_follow_up": Mock(),
+            "TtsCooldownError": type("TtsCooldownError", (RuntimeError,), {}),
+            "tts_failure_reply": lambda exc: "语音生成失败",
         })
         event, matcher = SimpleNamespace(time=NOW.timestamp()), SimpleNamespace(finish=AsyncMock())
         result = contracts.ChatRuntimeResult(reply="voice", stored_assistant="voice")

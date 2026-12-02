@@ -530,7 +530,7 @@ class SystemDiagnosticsReportTests(unittest.TestCase):
         self.assertEqual(payload.zone_status.status, self.report.STATUS_UNKNOWN)
         self.assertEqual(payload.fault_layer, self.report.VOICE_LAYER_ENDPOINT)
         self.assertIn("非本机地址，本次未主动访问", payload.report_text)
-        self.assertIn("未验证健康接口、IndexTTS2、语言和运行观测", payload.report_text)
+        self.assertIn("未验证健康接口、云端语音模型、语言和运行观测", payload.report_text)
         self.assertNotIn("- IndexTTS2", payload.report_text)
 
     def test_voice_detail_service_failure_stops_before_model(self):
@@ -548,7 +548,7 @@ class SystemDiagnosticsReportTests(unittest.TestCase):
         self.assertEqual(payload.fault_layer, self.report.VOICE_LAYER_SERVICE)
         self.assertIn("本地服务：不可用", payload.report_text)
         self.assertIn("健康接口：未继续检查（本地服务不可达）", payload.report_text)
-        self.assertIn("IndexTTS2：未继续判断（本地服务不可达）", payload.report_text)
+        self.assertIn("云端语音模型：未继续判断（本地服务不可达）", payload.report_text)
         self.assertIn("语言：未继续判断（本地服务不可达）", payload.report_text)
         self.assertIn("最近生成观测：未继续判断（本地服务不可达）", payload.report_text)
         self.assertIn("最近发送观测：未继续判断（本地服务不可达）", payload.report_text)
@@ -569,10 +569,10 @@ class SystemDiagnosticsReportTests(unittest.TestCase):
         self.assertIn("启动策略：按需自动冷启动", payload.report_text)
         self.assertIn("当前未运行，符合按需冷启动待机设计", payload.report_text)
         self.assertIn("健康接口：本次未检查（服务尚未冷启动）", payload.report_text)
-        self.assertIn("IndexTTS2：未继续判断（服务尚未冷启动）", payload.report_text)
+        self.assertIn("云端语音模型：未继续判断（服务尚未冷启动）", payload.report_text)
         self.assertIn("最近生成观测：暂无结构化成功证据", payload.report_text)
         self.assertIn("最近发送观测：暂无结构化成功证据", payload.report_text)
-        self.assertIn("启动、模型加载和端到端能力仍未验证", payload.report_text)
+        self.assertIn("启动、云端线路和端到端能力仍未验证", payload.report_text)
         self.assertNotIn("语音区诊断：降级", payload.report_text)
         self.assertEqual(
             self.report.voice_runtime_status_label(
@@ -594,10 +594,10 @@ class SystemDiagnosticsReportTests(unittest.TestCase):
 
         self.assertEqual(payload.zone_status.status, self.report.STATUS_NORMAL)
         self.assertEqual(payload.fault_layer, self.report.VOICE_LAYER_STARTUP)
-        self.assertIn("IndexTTS2：未加载，等待首次生成时按需加载", payload.report_text)
+        self.assertIn("云端语音模型：未加载，等待首次生成时按需加载", payload.report_text)
         self.assertIn("最近生成观测：暂无结构化成功证据", payload.report_text)
         self.assertIn("最近发送观测：暂无结构化成功证据", payload.report_text)
-        self.assertIn("本次没有触发模型加载或真实生成", payload.report_text)
+        self.assertIn("本次没有触发云端线路或真实生成", payload.report_text)
         self.assertEqual(
             self.report.voice_runtime_status_label(
                 self.voice_evidence(model_loaded=False)

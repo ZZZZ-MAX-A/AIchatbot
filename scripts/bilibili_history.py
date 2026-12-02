@@ -41,6 +41,11 @@ def main(argv=None) -> int:
             )
             _, result = qq_bilibili_background(config, conversation=conversation, owner_id=qq_scope.qq_owner,
                                               history=original, query=args.query)
+            from src.plugins.ai_chat.bilibili_capabilities import qq_bilibili_capabilities
+            capability_text, capability_status = qq_bilibili_capabilities(
+                config, conversation=conversation, owner_id=qq_scope.qq_owner)
+            result["capabilities"] = capability_status
+            result["capability_estimated_tokens"] = (len(capability_text.encode("utf-8")) + 2) // 3
         else:
             snapshot = writer.store.snapshot(writer.scope, provider=config.memory_rag_embedding_provider,
                                              model=config.memory_rag_embedding_model)

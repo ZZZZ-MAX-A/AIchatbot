@@ -9,6 +9,7 @@ dependencies = [
     # keep the reviewed compatibility window explicit until that API is public.
     "httpcore>=1.0.9,<1.1",
     "httpx>=0.28.1,<0.29",
+    "imageio-ffmpeg>=0.6,<0.7",
     "langchain>=1.0.0",
     "langchain-openai>=1.0.0",
     "langgraph>=1.0.0",

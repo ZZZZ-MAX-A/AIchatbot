@@ -1,6 +1,11 @@
 $ErrorActionPreference = "Stop"
 
 $projectRoot = Split-Path -Parent $PSScriptRoot
+if (Test-Path -LiteralPath (Join-Path $projectRoot "tools\napcat-runtime-lock.json")) {
+    & (Join-Path $PSScriptRoot "start-napcat-shell.ps1") @args
+    exit $LASTEXITCODE
+}
+
 $napcatDir = Join-Path $projectRoot "tools\NapCatQQ\bootmain"
 $quickBat = Join-Path $napcatDir "napcat.quick.bat"
 $normalBat = Join-Path $napcatDir "napcat.bat"

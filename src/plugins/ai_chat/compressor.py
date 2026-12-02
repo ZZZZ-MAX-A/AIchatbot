@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .config import AiChatConfig
-from .database import connect, current_persona_memory_id, ensure_database
+from .database import archive_messages, connect, current_persona_memory_id, ensure_database
 from .gap_scene_summaries import clear_gap_scene_summaries
 from .llm import summarize_messages_with_detail
 from .summaries import add_summary
@@ -53,6 +53,7 @@ def _oldest_messages(session_key: str, limit: int) -> list[Any]:
 def _delete_message_range(session_key: str, start_id: int, end_id: int) -> int:
     ensure_database()
     with connect() as connection:
+        archive_messages(connection, session_key, start_id, end_id)
         cursor = connection.execute(
             """
             DELETE FROM messages
@@ -83,6 +84,11 @@ async def compress_session(
     session_key: str,
     force: bool = False,
 ) -> CompressionResult:
+    """Compress one normal batch; force only bypasses automatic scheduling gates.
+
+    Manual retries preserve the recent-message window and minimum source size,
+    just like automatic compression. They never flush the whole session.
+    """
     if not force and not config.enable_memory_compression:
         return CompressionResult(False, "自动压缩未启用")
 
@@ -90,7 +96,7 @@ async def compress_session(
     if not force and total <= config.max_stored_messages_per_session:
         return CompressionResult(False, "消息数量未超过压缩阈值")
 
-    keep_recent = 0 if force else max(config.summary_keep_recent_messages, 0)
+    keep_recent = max(config.summary_keep_recent_messages, 0)
     compressible_count = total - keep_recent
     if compressible_count <= 0:
         return CompressionResult(False, "可压缩消息不足")
@@ -102,11 +108,8 @@ async def compress_session(
             source_message_count=compressible_count,
         )
 
-    if force:
-        batch_size = compressible_count
-    else:
-        batch_size = config.summary_batch_messages if config.summary_batch_messages > 0 else compressible_count
-        batch_size = min(batch_size, compressible_count)
+    batch_size = config.summary_batch_messages if config.summary_batch_messages > 0 else compressible_count
+    batch_size = min(batch_size, compressible_count)
     if min_source_messages and batch_size < min_source_messages:
         return CompressionResult(
             False,

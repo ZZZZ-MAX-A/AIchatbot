@@ -84,6 +84,18 @@ def vision_failure_code(error: object) -> str:
 
 def tts_failure_code(error: object) -> str:
     text = _safe_error_text(error)
+    # Keep the shared reliability registry's stable categories; the bridge log
+    # retains the more specific provider error for user-facing diagnostics.
+    if "provider_rate_limited" in text:
+        return "model_rate_limited"
+    if "provider_synthesis_failed" in text or "provider_request_rejected" in text:
+        return "invalid_model_response"
+    for code in (
+        "authorization_failed", "invalid_configuration", "invalid_model_response",
+        "data_validation_failed", "model_not_found", "connection_failed", "request_timeout",
+    ):
+        if code in text:
+            return code
     if any(marker in text for marker in ("401", "403", "unauthorized", "forbidden")):
         return "authorization_failed"
     if any(
@@ -97,8 +109,12 @@ def tts_failure_code(error: object) -> str:
         )
     ):
         return "request_timeout"
-    if any(marker in text for marker in ("429", "rate limit", "quota")):
+    if any(marker in text for marker in ("429", "rate limit", "quota", "provider_rate_limited")):
         return "model_rate_limited"
+    if any(marker in text for marker in ("500", "502", "503", "504", "server error", "bad gateway", "gateway timeout")):
+        return "invalid_model_response"
+    if any(marker in text for marker in ("400 bad request", "422 unprocessable", "invalid request")):
+        return "invalid_model_response"
     if any(
         marker in text
         for marker in (
@@ -133,6 +149,10 @@ def tts_failure_code(error: object) -> str:
             "voice_id is empty",
             "音色未配置",
             "voice not found",
+            "request_limit_invalid",
+            "provider_not_configured",
+            "voice_not_configured",
+            "artifact_id_invalid",
         )
     ):
         return "invalid_configuration"
@@ -145,6 +165,10 @@ def tts_failure_code(error: object) -> str:
             "invalid json",
             "jsondecode",
             "empty response",
+            "provider_audio_missing",
+            "provider_audio_url_invalid",
+            "provider_audio_format_invalid",
+            "provider_audio_invalid",
         )
     ):
         return "invalid_model_response"
@@ -157,6 +181,8 @@ def tts_failure_code(error: object) -> str:
             "tts output exceeds duration limit",
             "audio path",
             "empty tts segments",
+            "segments_invalid",
+            "audio_too_long",
         )
     ):
         return "data_validation_failed"

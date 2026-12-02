@@ -1,17 +1,18 @@
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 from importlib.metadata import PackageNotFoundError, version as package_version
 from pathlib import Path
 from time import monotonic
 
 import httpx
-from nonebot import get_bot, get_driver, on_command, on_message
+from nonebot import get_bot, get_driver, logger, on_command, on_message
 from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent, MessageEvent, MessageSegment, PrivateMessageEvent
 from nonebot.exception import MatcherException, ProcessException
 from nonebot.matcher import Matcher
+from nonebot.message import event_preprocessor
 from nonebot.params import CommandArg
 from nonebot.plugin import PluginMetadata
 from nonebot.rule import Rule, to_me
@@ -33,6 +34,8 @@ from .access_store import (
 )
 from .base_prompt import load_base_chat_reminder
 from .bilibili_context import qq_bilibili_background
+from .bilibili_capabilities import qq_bilibili_capabilities
+from .bilibili_intent_tools import qq_bilibili_intent_tools
 from .encyclopedia_observability import write_encyclopedia_turn_log_safely
 from .chat_contracts import (
     ChatImageContext,
@@ -50,18 +53,45 @@ from .chat_graph_bridge import (
     run_chat_graph_session,
 )
 from .chat_weather import (
+    CHINA_STANDARD_TIME,
     ChatWeatherMode,
+    WeatherIntentKind,
     build_weather_system_context,
     build_weather_unavailable_system_context,
     cached_weather_forecast,
     detect_weather_intent,
-    fetch_open_meteo_forecast,
+    fetch_open_meteo_forecasts,
     normalize_chat_weather_mode,
     remember_weather_forecast,
+    remember_weather_failure,
     shadow_weather_intent,
+    weather_fetch_in_backoff,
 )
 from .compressor import CompressionResult, compress_session
+from .chat_weather_location import (
+    WeatherLocationError,
+    resolve_weather_location,
+    weather_location_command,
+)
 from .config import load_config
+from .local_asr_runtime import (
+    QQVoiceError,
+    event_has_record,
+    status_lines as local_asr_status_lines,
+    transcribe_owner_event,
+    voice_failure_reply,
+)
+from .qq_video_runtime import (
+    MAX_FRAMES as QQ_VIDEO_MAX_FRAMES,
+    QQVideoError,
+    append_video_evidence,
+    event_has_video,
+    normalize_video_event,
+    video_failure_reply,
+    video_evidence_scope,
+    video_turn,
+    wait_for_video_turn,
+)
 from .database import (
     DATABASE_PATH,
     connect,
@@ -193,9 +223,10 @@ from .main_agent_observability import build_main_llm_failure_log_message, redact
 from .llm import (
     active_persona_prompt_path,
     ask_llm,
+    is_unusable_reply,
     load_persona_prompt,
 )
-from .media_reliability import observe_image_gen_safely
+from .media_reliability import observe_image_gen_safely, tts_failure_code
 from .image_gen import (
     ImageArtifact,
     ImageGenError,
@@ -287,7 +318,14 @@ from .rag.schema import (
     SOURCE_MANUAL_PREFERENCE,
     SOURCE_SESSION_SUMMARY,
 )
-from .rate_limit import check_rate_limit, check_rate_limits
+from .rate_limit import (
+    check_rate_limit,
+    check_rate_limits,
+    rate_limit_remaining,
+    reserve_rate_limit,
+    commit_rate_limit,
+    release_rate_limit,
+)
 from .reliability_events import (
     ReliabilityOutcome,
     begin_runtime_lifecycle_safely,
@@ -353,13 +391,14 @@ from .reunion import (
     reunion_allowed,
 )
 from .chat_interactions import InteractionKey, InteractionStore
+from .chat_follow_up import ChatFollowUps, FollowUpTools, PendingFollowUp
 
 from .sticker_intent import (
     STICKER_INTENT_SYSTEM_CONTEXT,
     extract_sticker_intent,
 )
 from .sticker_library import ALLOWED_PERSONA_KEYS, load_approved_sticker_library
-from .sticker_attachment import send_selected_sticker_attachment
+from .sticker_attachment import StickerAttachmentSender, send_selected_sticker_attachment
 from .sticker_classifier import (
     RemoteStickerClassifierSettings,
     StickerClassifierResult,
@@ -723,9 +762,9 @@ def tts_status_lines() -> list[str]:
         f"自动启动：{'开启' if config.tts_auto_start else '关闭'}",
         f"启动等待：{config.tts_startup_wait_seconds} 秒",
         f"语音超时：{config.tts_timeout_seconds} 秒",
-        f"文本上限：{config.tts_max_chars} 字",
-        f"总时长上限：{config.tts_max_total_seconds} 秒",
-        f"冷却：{config.tts_cooldown_seconds} 秒",
+        f"单次文本上限：{config.tts_max_chars} 字（整理动作括号后计算）",
+        f"单次生成音频上限：{config.tts_max_total_seconds} 秒",
+        f"冷却：成功发送后 {config.tts_cooldown_seconds} 秒；失败不计入冷却",
     ]
     return lines
 
@@ -787,7 +826,11 @@ def _is_private_enabled(event: MessageEvent) -> bool:
 
 
 def _is_group_enabled(event: MessageEvent) -> bool:
-    return config.enable_group_chat and isinstance(event, GroupMessageEvent)
+    return (
+        config.enable_group_chat
+        and isinstance(event, GroupMessageEvent)
+        and conversation_scope(event).role_card_key != "xiaoling"
+    )
 
 
 async def private_rule(event: MessageEvent) -> bool:
@@ -839,26 +882,128 @@ def session_key(event: MessageEvent) -> str:
 
 
 def conversation_scope(event: MessageEvent) -> ConversationScope:
-    is_group = isinstance(event, GroupMessageEvent)
+    return resolve_qq_conversation(
+        str(getattr(event, "self_id", "")),
+        user_id(event),
+        group_id=group_id(event) if isinstance(event, GroupMessageEvent) else "",
+        legacy_session_key=session_key(event),
+    )
+
+
+def resolve_qq_conversation(
+    bot_self_id: str, peer_id: str, *, legacy_session_key: str, group_id: str = "",
+) -> ConversationScope:
     settings = getattr(config, "persona_routing", PersonaRoutingSettings())
     binding = next((item for item in settings.bindings
-                    if item.bot_self_id == str(getattr(event, "self_id", ""))), None)
+                    if item.bot_self_id == bot_self_id), None)
     available_role_card_keys = (frozenset({binding.role_card_key})
         if binding is not None and role_card_by_key(binding.role_card_key) is not None
         else frozenset())
     return resolve_conversation_scope(
         settings,
-        bot_self_id=str(getattr(event, "self_id", "")),
-        user_id=user_id(event),
-        chat_type="group" if is_group else "private",
-        group_id=group_id(event) if is_group else "",
-        legacy_session_key=session_key(event),
+        bot_self_id=bot_self_id,
+        user_id=peer_id,
+        chat_type="group" if group_id else "private",
+        group_id=group_id,
+        legacy_session_key=legacy_session_key,
         available_role_card_keys=available_role_card_keys,
     )
 
 
 def chat_session_key(event: MessageEvent) -> str:
     return conversation_scope(event).runtime_session_key
+
+
+def log_chat_follow_up_error(exc: Exception) -> None:
+    logger.warning(f"QQ chat follow-up failed ({type(exc).__name__})")
+
+
+async def deliver_chat_follow_up(pending: PendingFollowUp) -> None:
+    interaction_key = owner_interaction_lock_key(pending.bot_id, pending.user_id)
+    async with session_lock(interaction_key), session_lock(pending.session_key):
+        if not _chat_follow_ups.is_current(pending):
+            return
+        scope = resolve_qq_conversation(*pending.target, legacy_session_key=f"private:{pending.user_id}")
+        if (
+            _chat_follow_ups.clock() >= pending.expires_at
+            or not config.enable_private_chat
+            or pending.user_id != config.bot_owner_qq
+            or pending.user_id in current_access().user_blacklist
+            or scope.configuration_error
+            or (scope.persona_id, scope.role_card_key, scope.runtime_session_key)
+            != (pending.persona_id, pending.role_card_key, pending.session_key)
+        ):
+            _chat_follow_ups.take(pending)
+            return
+        try:
+            bot = get_bot(pending.bot_id)
+        except KeyError:
+            return
+        if not isinstance(bot, Bot):
+            _chat_follow_ups.take(pending)
+            return
+        if not _chat_follow_ups.take(pending) or _chat_follow_ups.clock() >= pending.expires_at:
+            return
+        await bot.call_api(
+            "send_private_msg", user_id=int(pending.user_id),
+            message=MessageSegment.text(pending.message),
+        )
+        sent_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        if scope.routing_v2_active and not scope.memory_v2_active:
+            ephemeral_persona_history.append_assistant_message(
+                pending.session_key, pending.message, config.max_context_messages, sent_at=sent_at,
+            )
+            return
+        storage = persona_memory_database_scope(scope.persona_id) if scope.memory_v2_active else nullcontext()
+        with storage:
+            append_message(
+                pending.session_key, "assistant", pending.message, "private", pending.user_id,
+                delivered_at=sent_at,
+            )
+
+
+_chat_follow_ups = ChatFollowUps(
+    PROJECT_ROOT / "data" / "chat-follow-ups.db", deliver_chat_follow_up,
+    on_error=log_chat_follow_up_error,
+)
+_driver.on_startup(_chat_follow_ups.restore)
+_driver.on_shutdown(_chat_follow_ups.stop)
+
+
+@event_preprocessor
+async def cancel_chat_follow_up_on_private_message(event: PrivateMessageEvent) -> None:
+    if not is_owner(config, event) or event.user_id == event.self_id:
+        return
+    try:
+        _chat_follow_ups.observe_message(str(event.self_id), user_id(event), event.message_id)
+    except Exception as exc:
+        log_chat_follow_up_error(exc)
+
+
+def record_chat_reply_for_follow_up(
+    event: MessageEvent, result: ChatRuntimeResult, *, reply_completed_at: float | None = None,
+) -> None:
+    if not isinstance(event, PrivateMessageEvent) or not result.interaction_success_eligible:
+        return
+    try:
+        scope = conversation_scope(event)
+        if not is_owner(config, event) or scope.configuration_error:
+            return
+        if reply_completed_at is None:
+            reply_completed_at = _chat_follow_ups.clock()
+        target = scope.bot_self_id, user_id(event)
+        _chat_follow_ups.record_reply(target, event.message_id, reply_completed_at)
+        draft = getattr(result, "follow_up", None)
+        if draft is None:
+            return
+        _chat_follow_ups.schedule(
+            draft, bot_id=target[0], user_id=target[1],
+            persona_id=scope.persona_id, role_card_key=scope.role_card_key,
+            session_key=scope.runtime_session_key, message_id=event.message_id,
+            reply_completed_at=reply_completed_at,
+        )
+    except Exception as exc:
+        log_chat_follow_up_error(exc)
 
 
 def persona_memory_id_from_session_key(key: str) -> str:
@@ -1403,6 +1548,16 @@ async def build_chat_prompt_context(
         history.append({"role": "system", "content": semantic_voice_instruction()})
     if has_image_context:
         history.append({"role": "system", "content": vision_safety_context()})
+    if uses_persistent_memory and event.message_type == "private" and is_owner(config, event):
+        try:
+            capability_context, capability_status = await asyncio.to_thread(
+                qq_bilibili_capabilities, config, conversation=conversation_scope(event), owner_id=user_id(event),
+            )
+            if capability_context:
+                history.append({"role": "system", "content": capability_context})
+            bilibili_memory_status["capabilities"] = capability_status
+        except Exception:
+            bilibili_memory_status["capabilities"] = {"status": "unavailable"}
     history.append({"role": "system", "content": current_message_identity_context(event)})
     event_user_id = user_id(event)
     event_group_id = group_id(event) if isinstance(event, GroupMessageEvent) else None
@@ -1447,7 +1602,7 @@ def build_chat_user_content(
     semantic_goal: str,
     preserve_original: bool,
 ) -> ChatUserContent:
-    original_user_content = combine_text_and_images(text, image_descriptions)
+    original_user_content = append_video_evidence(combine_text_and_images(text, image_descriptions))
     user_content = original_user_content
     if semantic_voice:
         user_content = semantic_voice_user_text(
@@ -1847,6 +2002,7 @@ async def tts_health_snapshot() -> dict[str, object]:
             "ok": False,
             "loaded": None,
             "language": "",
+            "provider": "",
             "detail": "disabled",
         }
     if not is_loopback_service_url(config.tts_service_url):
@@ -1870,6 +2026,7 @@ async def tts_health_snapshot() -> dict[str, object]:
                 "ok": False,
                 "loaded": None,
                 "language": "",
+                "provider": "",
                 "detail": f"HTTP {response.status_code}",
             }
         payload = response.json()
@@ -1880,6 +2037,7 @@ async def tts_health_snapshot() -> dict[str, object]:
             "ok": bool(payload.get("ok")),
             "loaded": payload.get("loaded"),
             "language": str(payload.get("language") or ""),
+            "provider": str(payload.get("provider") or ""),
             "detail": "ok" if payload.get("ok") else "service returned not ok",
         }
     except Exception as exc:
@@ -1924,7 +2082,7 @@ def diagnostics_graph_runtime_lines(state: DiagnosticsState) -> list[str]:
         f"MainAgent：{'开启' if flags.get('enable_main_agent') else '关闭'}",
         f"TTS：{'开启' if flags.get('enable_tts') else '关闭'}",
         f"TTS 服务：{tts_service_status} ({tts.get('detail', 'unknown')})",
-        f"IndexTTS2 已加载：{_diagnostics_bool_label(tts.get('loaded'))}",
+        "TTS 引擎：阿里云百炼云端语音（无本地模型）",
         f"TTS 语言：{tts.get('language') or '未知'}",
         f"图片缓存：{state.image_cache_stats.get('total', 0)} 条",
         f"最近错误：{len(state.recent_errors)} 条",
@@ -1955,6 +2113,7 @@ def tts_status_reply_lines(tts_health: dict[str, object] | None = None) -> list[
                 enabled=True,
                 service_ok=health_ok if isinstance(health_ok, bool) else None,
                 model_loaded=loaded if isinstance(loaded, bool) else None,
+                provider=str(health.get("provider") or ""),
                 auto_start_enabled=auto_start,
                 service_is_loopback=(
                     False
@@ -1983,15 +2142,12 @@ def tts_status_reply_lines(tts_health: dict[str, object] | None = None) -> list[
         else:
             lines.append("本地服务：未验证。")
         if health_ok is True:
-            if loaded is False:
-                lines.append("IndexTTS2：未加载，等待首次生成时按需加载。")
-            else:
-                lines.append(f"IndexTTS2：{'已加载' if loaded is True else '未知'}。")
+            lines.append("云端语音：转接服务就绪，无本地模型和显存占用。")
             lines.append(f"语言：{health.get('language') or '未知'}。")
         elif reachable is False and auto_start:
-            lines.append("IndexTTS2：未继续判断（服务尚未冷启动）。")
+            lines.append("云端语音：等待按需启动转接服务。")
         else:
-            lines.append("IndexTTS2：未继续判断。")
+            lines.append("云端语音：未继续判断。")
     if candidate is None:
         lines.append("最近语音候选：无。")
     else:
@@ -2657,11 +2813,11 @@ def summary_status_lines(key: str) -> list[str]:
     min_count = max(config.summary_min_source_messages, 0)
     auto_compressible = max(raw_count - max(config.summary_keep_recent_messages, 0), 0)
     if min_count <= 0:
-        manual_status = "可执行" if raw_count > 0 else "暂无原文"
-    elif raw_count >= min_count:
+        manual_status = "可执行" if auto_compressible > 0 else "暂无可压缩旧消息"
+    elif auto_compressible >= min_count:
         manual_status = "可执行"
     else:
-        manual_status = f"不足，还差 {min_count - raw_count} 条"
+        manual_status = f"不足，保留最近原文后还差 {min_count - auto_compressible} 条"
     return [
         f"当前会话摘要：{current['summary_count']}",
         f"当前会话已压缩消息：{current['summarized_message_count']}",
@@ -2677,6 +2833,7 @@ def summary_status_lines(key: str) -> list[str]:
         f"每次压缩条数：{config.summary_batch_messages}",
         f"最低摘要消息：{config.summary_min_source_messages}",
         f"手动压缩：{manual_status}",
+        "手动规则：重试一批旧消息，保留最近原文；不再清空当前短时会话。",
         f"上下文摘要数：{config.max_session_summaries_in_context}",
         f"空窗摘要：{'开启' if config.enable_gap_scene_summaries else '关闭'}",
         f"当前空窗摘要数：{gap['summary_count']}",
@@ -2716,7 +2873,9 @@ def owner_public_context() -> str:
     if config.bot_owner_qq:
         lines.append(f"- 主人 QQ 号：{config.bot_owner_qq}")
     if config.bot_owner_public_name:
-        lines.append(f"- 主人公开称呼/QQ 名字：{config.bot_owner_public_name}")
+        lines.append(
+            f"- 主人公开称呼/QQ 名字（仅用于回答「主人是谁」，不得用来称呼主人）：{config.bot_owner_public_name}"
+        )
     lines.extend(
         [
             "- 以上信息允许向非主人说明。",
@@ -2879,7 +3038,8 @@ async def run_memory_admin_graph(
                 current.reply_text = "\n".join(lines)
         elif current.action == MemoryAdminAction.COMPRESS_SESSION:
             try:
-                result = await compress_session(config, key, force=True)
+                async with session_lock(key):
+                    result = await compress_session(config, key, force=True)
             except Exception as exc:
                 log_ai_event_error(exc, event)
                 current.reply_text = f"压缩失败：{type(exc).__name__}"
@@ -3114,14 +3274,77 @@ async def run_notification_graph(
     return await runner.run(state)
 
 
+def _tts_cooldown_key(event: MessageEvent) -> str:
+    return f"tts:cooldown:{conversation_scope(event).runtime_session_key}"
+
+
 def check_tts_cooldown(event: MessageEvent) -> tuple[bool, str | None]:
     if is_owner(config, event):
-        ok, wait_seconds = check_rate_limit(
-            f"tts:cooldown:{conversation_scope(event).runtime_session_key}",
-            config.tts_cooldown_seconds,
-        )
-        return (True, None) if ok else (False, f"语音生成冷却中，请等 {wait_seconds} 秒。")
+        wait_seconds = rate_limit_remaining(_tts_cooldown_key(event), config.tts_cooldown_seconds)
+        return (True, None) if not wait_seconds else (False, f"语音冷却中，还需 {wait_seconds} 秒。")
     return False, "只有主人可以使用语音功能。"
+
+
+def reserve_tts_cooldown(event: MessageEvent):
+    allowed, wait_seconds, reservation = reserve_rate_limit(
+        _tts_cooldown_key(event), config.tts_cooldown_seconds)
+    reason = None if allowed else (
+        f"语音冷却中，还需 {wait_seconds} 秒。" if wait_seconds
+        else "上一条语音还在生成或发送中，请等它完成；这不是失败冷却。")
+    return allowed, reason, reservation
+
+
+def release_tts_cooldown(reservation) -> None:
+    release_rate_limit(reservation)
+
+
+def commit_tts_cooldown(reservation) -> None:
+    commit_rate_limit(reservation)
+
+
+class TtsCooldownError(RuntimeError):
+    def __init__(self, message: str):
+        super().__init__(message)
+
+
+class TtsSendError(RuntimeError):
+    pass
+
+
+def tts_limit_reply(prefix: str = "") -> str:
+    message = (
+        f"当前单次语音上限是 {config.tts_max_chars} 字、生成音频 {config.tts_max_total_seconds} 秒。"
+        "请缩短内容后重试；长度检查失败不会触发冷却。"
+    )
+    return f"{prefix}{message}" if prefix else message
+
+
+def tts_failure_reply(exc: Exception | None, *, send_failed: bool = False) -> str:
+    if str(exc) in {"audio_too_long", "TTS output exceeds duration limit"}:
+        return tts_limit_reply(f"合成音频超过 {config.tts_max_total_seconds} 秒，未发送。")
+    if send_failed or isinstance(exc, TtsSendError):
+        detail = "音频已生成，但 QQ 没有确认送达。"
+    else:
+        token = str(exc).split(maxsplit=1)[0] if str(exc) else ""
+        code = (token if token in {"provider_synthesis_failed", "provider_request_rejected"}
+                else tts_failure_code(exc or "tts_failed"))
+        detail = {
+            "request_timeout": "语音服务等待超时。",
+            "connection_failed": "本机转接服务或云端连接暂时不可用。",
+            "model_rate_limited": "云端语音服务正在限流，请稍后再试。",
+            "authorization_failed": "云端语音授权失败，需要检查服务配置。",
+            "invalid_configuration": "语音服务配置不完整或无效。",
+            "model_not_found": "当前云端语音模型不可用。",
+            "invalid_model_response": "云端没有返回有效音频。",
+            "data_validation_failed": "生成结果没有通过音频或时长检查。",
+            "provider_synthesis_failed": "云端合成请求失败。",
+            "provider_request_rejected": "云端拒绝了本次合成请求，请检查文本和模型参数。",
+            "provider_rate_limited": "云端语音服务正在限流，请稍后再试。",
+        }.get(code, "语音服务遇到未分类错误，已记录安全诊断信息。")
+    return (
+        f"{detail}本次失败不计入语音冷却；成功发送后冷却 {config.tts_cooldown_seconds} 秒。"
+        f"单次限制：{config.tts_max_chars} 字、音频 {config.tts_max_total_seconds} 秒。"
+    )
 
 
 def tts_text_limit(language: str) -> int:
@@ -3149,21 +3372,34 @@ async def send_tts_record(
     if route is None:
         raise RuntimeError("TTS is disabled for this persona route")
     voice_id, emotion = route
-    tts_result = await request_tts(
-        config,
-        adapted,
-        voice_id=voice_id,
-        emotion=emotion,
-        trim_trailing_noise=tts_trailing_noise_cleanup_for_event(event),
-        refresh_cache=refresh_cache,
-    )
     if not isinstance(event, PrivateMessageEvent):
         raise RuntimeError("TTS is private only")
-    await bot.call_api(
-        "send_private_msg",
-        user_id=int(event.user_id),
-        message=MessageSegment.record(str(tts_result.audio_path)),
-    )
+    allowed, reason, reservation = reserve_tts_cooldown(event)
+    if not allowed:
+        raise TtsCooldownError(reason or "语音冷却中，请稍后再试。")
+    sent = False
+    try:
+        tts_result = await request_tts(
+            config,
+            adapted,
+            voice_id=voice_id,
+            emotion=emotion,
+            trim_trailing_noise=tts_trailing_noise_cleanup_for_event(event),
+            refresh_cache=refresh_cache,
+        )
+        try:
+            await bot.call_api(
+                "send_private_msg",
+                user_id=int(event.user_id),
+                message=MessageSegment.record(str(tts_result.audio_path)),
+            )
+        except Exception as exc:
+            raise TtsSendError("tts_qq_send_failed") from exc
+        sent = True
+        commit_tts_cooldown(reservation)
+    finally:
+        if not sent:
+            release_tts_cooldown(reservation)
     if counts_as_chat:
         record_owner_interaction_success(event)
 
@@ -3202,13 +3438,13 @@ async def handle_direct_or_last_tts(
             refresh_cache=intent.refresh_cache,
             force_language=intent.language,
         )
+    except TtsCooldownError as exc:
+        await matcher.finish(str(exc))
     except ValueError:
-        await matcher.finish(
-            f"这段太长了，当前中文语音最多支持 {config.tts_max_chars} 字。你可以让我读其中一小段。"
-        )
+        await matcher.finish(tts_limit_reply("这段没有生成："))
     except Exception as exc:
         log_ai_event_error(exc, event)
-        await matcher.finish("语音生成失败了，请稍后再试。")
+        await matcher.finish(tts_failure_reply(exc))
     await matcher.finish()
     return True
 
@@ -3233,7 +3469,7 @@ async def run_voice_graph_intent(
         language=intent.language,
     )
     adapted_holder: dict[str, object] = {}
-    error_holder: dict[str, Exception] = {}
+    error_holder: dict[str, object] = {}
     semantic_context: dict[str, object] = {}
 
     def set_error(current: VoiceState, error: str) -> VoiceState:
@@ -3408,6 +3644,10 @@ async def run_voice_graph_intent(
             route = tts_route_for_event(event)
             if route is None:
                 return set_error(current, "tts_disabled")
+            allowed, reason, reservation = reserve_tts_cooldown(event)
+            if not allowed:
+                return set_error(current, f"cooldown:{reason or '语音冷却中，请稍后再试。'}")
+            error_holder["tts_reservation"] = reservation
             voice_id, emotion = route
             tts_result = await request_tts(
                 config,
@@ -3417,7 +3657,10 @@ async def run_voice_graph_intent(
                 trim_trailing_noise=tts_trailing_noise_cleanup_for_event(event),
                 refresh_cache=current.refresh_cache,
             )
-        except Exception as exc:
+        except BaseException as exc:
+            release_tts_cooldown(error_holder.pop("tts_reservation", None))
+            if not isinstance(exc, Exception):
+                raise
             error_holder["exception"] = exc
             return set_error(current, "tts_failed")
         current.audio_path = tts_result.audio_path
@@ -3426,6 +3669,7 @@ async def run_voice_graph_intent(
 
     async def send_private_record_node(current: VoiceState) -> VoiceState:
         if current.audio_path is None:
+            release_tts_cooldown(error_holder.pop("tts_reservation", None))
             return set_error(current, "tts_failed")
         try:
             await bot.call_api(
@@ -3433,10 +3677,14 @@ async def run_voice_graph_intent(
                 user_id=int(event.user_id),
                 message=MessageSegment.record(str(current.audio_path)),
             )
-        except Exception as exc:
+        except BaseException as exc:
+            release_tts_cooldown(error_holder.pop("tts_reservation", None))
+            if not isinstance(exc, Exception):
+                raise
             error_holder["exception"] = exc
             return set_error(current, "send_failed")
         current.sent = True
+        commit_tts_cooldown(error_holder.pop("tts_reservation", None))
         if mode == VoiceMode.SEMANTIC_REPLY:
             semantic_context["assistant_sent_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         if mode == VoiceMode.SEMANTIC_REPLY and semantic_context["result"].interaction_success_eligible:
@@ -3453,7 +3701,10 @@ async def run_voice_graph_intent(
             generate_tts=generate_tts_node,
             send_private_record=send_private_record_node,
         )
-        return await runner.run(state)
+        try:
+            return await runner.run(state)
+        finally:
+            release_tts_cooldown(error_holder.pop("tts_reservation", None))
 
     if mode == VoiceMode.SEMANTIC_REPLY:
         async with chat_turn_scope(event, chat_session_key(event)):
@@ -3476,6 +3727,7 @@ async def run_voice_graph_intent(
                 interaction_success_eligible=result.interaction_success_eligible,
                 tool_observation=result.tool_observation,
                 assistant_sent_at=semantic_context.get("assistant_sent_at"),
+                follow_up=result.follow_up,
             )
             shadow_state = safe_apply_shadow_runtime_result(
                 event,
@@ -3535,20 +3787,18 @@ async def finish_voice_graph_error(
         await matcher.finish("我现在没有可朗读的上一条回复。")
         return True
     if error == "text_too_long":
-        await matcher.finish(
-            f"这段太长了，当前中文语音最多支持 {config.tts_max_chars} 字。你可以让我读其中一小段。"
-        )
+        await matcher.finish(tts_limit_reply("这段没有生成："))
         return True
     if error in {"empty_chat_request", "empty_chat_response", "chat_graph_committed"}:
         return True
     if error in {"tts_failed", "send_failed"}:
         if exc is not None:
             log_ai_event_error(exc, event)
-        await matcher.finish("语音生成失败了，请稍后再试。")
+        await matcher.finish(tts_failure_reply(exc, send_failed=error == "send_failed"))
         return True
     if exc is not None:
         log_ai_event_error(exc, event)
-    await matcher.finish("语音生成失败了，请稍后再试。")
+    await matcher.finish(tts_failure_reply(exc))
     return True
 
 
@@ -3729,6 +3979,9 @@ async def require_owner(event: MessageEvent, matcher: Matcher) -> None:
 
 
 private_chat = on_message(rule=Rule(private_rule), priority=20, block=True)
+asr_status_cmd = on_command("语音识别状态", aliases={"asr_status"}, priority=5, block=True)
+video_status_cmd = on_command("视频识别状态", aliases={"video_status"}, priority=5, block=True)
+weather_location_cmd = on_command("天气地点", aliases={"切换天气地点", "weather_location"}, priority=5, block=True)
 shared_scene_hub = on_message(
     rule=Rule(shared_scene_hub_rule), priority=15, block=True
 )
@@ -3974,6 +4227,9 @@ async def run_memory_persist_graph(
         return current
 
     def save_assistant_message(current: MemoryPersistState) -> MemoryPersistState:
+        if is_unusable_reply(current.assistant_content):
+            current.assistant_saved = False
+            return current
         append_message(
             current.session_key,
             "assistant",
@@ -5064,11 +5320,12 @@ async def _evaluate_remote_sticker_classifier_result(
 
 
 async def _maybe_send_remote_sticker_attachment(
-    bot: Bot,
+    bot: Bot | None,
     event: MessageEvent,
     evaluation: RemoteStickerClassifierEvaluation,
     *,
     can_send=None,
+    sender: "StickerAttachmentSender | None" = None,
 ) -> RemoteStickerClassifierShadowSnapshot:
     global _chat_sticker_attachments_suspended
 
@@ -5083,6 +5340,7 @@ async def _maybe_send_remote_sticker_attachment(
         return replace(snapshot, attachment_status="suspended")
 
     async def onebot_sender(recipient: int, file_path: Path) -> None:
+        assert bot is not None
         await bot.call_api(
             "send_private_msg",
             user_id=recipient,
@@ -5094,7 +5352,7 @@ async def _maybe_send_remote_sticker_attachment(
         decision.selected_sticker_id,
         int(event.user_id),
         limits=sticker_limits_from_config(),
-        sender=onebot_sender,
+        sender=sender or onebot_sender,
         can_send=can_send,
     )
     if not send_result.sent:
@@ -5152,11 +5410,13 @@ def remote_sticker_scope_key(resolved_scope) -> str:
 
 
 def schedule_remote_sticker_classifier_shadow(
-    bot: Bot,
+    bot: Bot | None,
     event: MessageEvent,
     user_text: str,
     reply_text: str,
-) -> None:
+    *,
+    sender: "StickerAttachmentSender | None" = None,
+) -> "asyncio.Task[None] | None":
     global _remote_sticker_classifier_sample_id
 
     if not config.enable_remote_sticker_classifier or not config.enable_local_stickers:
@@ -5266,7 +5526,7 @@ def schedule_remote_sticker_classifier_shadow(
                 # Once delivery starts, finish its bookkeeping even if superseded.
                 # The sender rechecks freshness after async asset validation.
                 sending = asyncio.create_task(_maybe_send_remote_sticker_attachment(
-                    bot, event, evaluation, can_send=is_current,
+                    bot, event, evaluation, can_send=is_current, sender=sender,
                 ))
                 try:
                     snapshot = await asyncio.shield(sending)
@@ -5295,6 +5555,7 @@ def schedule_remote_sticker_classifier_shadow(
             expire_status()
 
     _remote_sticker_classifier_tasks[scope_key] = asyncio.create_task(run_classifier())
+    return _remote_sticker_classifier_tasks[scope_key]
 
 
 def schedule_chat_reply_sticker(
@@ -5312,6 +5573,8 @@ def schedule_chat_reply_sticker(
 async def build_chat_weather_context(
     event: MessageEvent,
     text: str,
+    *,
+    now: datetime | None = None,
 ) -> str:
     """Return ephemeral weather context without changing the normal chat route."""
     if not config.enable_chat_weather:
@@ -5322,51 +5585,80 @@ async def build_chat_weather_context(
     mode = normalize_chat_weather_mode(config.chat_weather_mode)
     if mode == ChatWeatherMode.OFF:
         return ""
+    local_now = (now or datetime.now(CHINA_STANDARD_TIME)).astimezone(CHINA_STANDARD_TIME)
     if mode == ChatWeatherMode.SHADOW:
-        shadow_weather_intent(text)
+        shadow_weather_intent(text, now=local_now)
         return ""
 
-    intent = detect_weather_intent(text, mode=mode)
-    if intent is None:
+    today = local_now.date()
+    intent = detect_weather_intent(text, mode=mode, now=local_now)
+    if intent is None and mode != ChatWeatherMode.OWNER_AUTO:
         return ""
+    answer_requested = intent is not None and intent.kind == WeatherIntentKind.EXPLICIT
     if config.chat_weather_provider != "open_meteo":
+        if not answer_requested:
+            return build_weather_unavailable_system_context(answer_requested=False)
         return build_weather_unavailable_system_context()
 
-    location = config.chat_weather_default_location.strip()
+    try:
+        active_location = resolve_weather_location(config)
+    except WeatherLocationError:
+        return build_weather_unavailable_system_context(answer_requested=answer_requested)
+    location = active_location.name
     if not location:
+        if not answer_requested:
+            return build_weather_unavailable_system_context(answer_requested=False)
         return build_weather_unavailable_system_context(needs_location=True)
     if not (
-        -90 <= config.chat_weather_default_latitude <= 90
-        and -180 <= config.chat_weather_default_longitude <= 180
+        -90 <= active_location.latitude <= 90
+        and -180 <= active_location.longitude <= 180
         and config.chat_weather_timeout_seconds > 0
     ):
+        if not answer_requested:
+            return build_weather_unavailable_system_context(answer_requested=False)
         return build_weather_unavailable_system_context()
 
-    forecast = cached_weather_forecast(
-        latitude=config.chat_weather_default_latitude,
-        longitude=config.chat_weather_default_longitude,
+    location_args = dict(
+        latitude=active_location.latitude,
+        longitude=active_location.longitude,
         location=location,
-        target_date=intent.target_date,
     )
-    if forecast is None:
+    target_date = intent.target_date if intent is not None else today
+    target_dates = (today, today + timedelta(days=1)) if mode == ChatWeatherMode.OWNER_AUTO else ()
+    target_dates = tuple(sorted(set((*target_dates, target_date))))
+    forecasts = {
+        target: cached_weather_forecast(**location_args, target_date=target)
+        for target in target_dates
+    }
+    missing_dates = tuple(target for target, value in forecasts.items() if value is None)
+    if missing_dates and weather_fetch_in_backoff(**location_args):
+        return build_weather_unavailable_system_context(answer_requested=answer_requested)
+    if missing_dates:
         try:
-            forecast = await fetch_open_meteo_forecast(
-                latitude=config.chat_weather_default_latitude,
-                longitude=config.chat_weather_default_longitude,
-                location=location,
-                target_date=intent.target_date,
+            fresh = await fetch_open_meteo_forecasts(
+                **location_args,
+                target_dates=missing_dates,
                 timeout_seconds=config.chat_weather_timeout_seconds,
             )
         except Exception:
             # Weather is optional. A provider, transport, or validation failure
             # must never prevent the existing Chatbot from replying normally.
-            return build_weather_unavailable_system_context()
-        remember_weather_forecast(
-            forecast,
-            latitude=config.chat_weather_default_latitude,
-            longitude=config.chat_weather_default_longitude,
-        )
-    return build_weather_system_context(forecast)
+            remember_weather_failure(**location_args)
+            return build_weather_unavailable_system_context(answer_requested=answer_requested)
+        for forecast in fresh:
+            forecasts[forecast.forecast_date] = forecast
+            remember_weather_forecast(
+                forecast,
+                latitude=active_location.latitude,
+                longitude=active_location.longitude,
+            )
+    return build_weather_system_context(
+        forecasts[target_date],
+        answer_requested=answer_requested,
+        related_forecasts=tuple(value for target, value in forecasts.items() if target != target_date),
+        reference_date=today,
+        tomorrow_means_today=intent is not None and intent.tomorrow_means_today,
+    )
 
 
 def combine_ephemeral_chat_system_contexts(*contexts: str) -> str:
@@ -5380,6 +5672,7 @@ async def generate_chat_text_response(
     user_content: ChatUserContent,
     *,
     role_card_key: str = "",
+    allow_follow_up: bool = False,
 ) -> ChatRuntimeResult | None:
     if user_content.vision_failed:
         return ChatRuntimeResult(
@@ -5405,8 +5698,19 @@ async def generate_chat_text_response(
     weather_context = await build_chat_weather_context(
         event,
         clean_text(event),
+        now=datetime.fromisoformat(local_time_snapshot.iso_datetime),
     )
     tool_observation: dict[str, object] = {}
+    bilibili_tools = await asyncio.to_thread(
+        qq_bilibili_intent_tools, config, conversation=conversation_scope(event), owner_id=user_id(event),
+        role_card_key=role_card_key,
+    )
+    follow_up_tools = None
+    if (
+        allow_follow_up and isinstance(event, PrivateMessageEvent) and is_owner(config, event)
+        and _chat_follow_ups.is_active_chat((str(event.self_id), user_id(event)), event.message_id)
+    ):
+        follow_up_tools = FollowUpTools()
     reply = None
     encyclopedia_reply_error = None
     try:
@@ -5428,6 +5732,8 @@ async def generate_chat_text_response(
             local_time_snapshot=local_time_snapshot,
             encyclopedia_query_text=clean_text(event),
             tool_observation=tool_observation,
+            bilibili_intent_tools=bilibili_tools,
+            follow_up_tools=follow_up_tools,
         )
     except asyncio.CancelledError as exc:
         encyclopedia_reply_error = exc
@@ -5446,6 +5752,9 @@ async def generate_chat_text_response(
         )
         record_encyclopedia_observation_safely(tool_observation, role_card_key)
 
+    follow_up = follow_up_tools.draft if follow_up_tools is not None else None
+    if follow_up is not None:
+        reply = reply.replace(follow_up.message, "").strip()
     extracted_intent = extract_sticker_intent(reply)
     reply = extracted_intent.visible_reply
     interaction_success_eligible = bool(reply)
@@ -5466,6 +5775,11 @@ async def generate_chat_text_response(
         time_observation=time_observation,
         interaction_success_eligible=interaction_success_eligible,
         tool_observation=tool_observation,
+        follow_up=(
+            follow_up
+            if follow_up is not None and interaction_success_eligible and not is_unusable_reply(reply)
+            else None
+        ),
         sticker_intent=(
             extracted_intent.intent
             if config.enable_chat_sticker_intent_shadow
@@ -5497,6 +5811,7 @@ async def generate_legacy_chat_response(
         prompt_context,
         user_content,
         role_card_key=role_card_key,
+        allow_follow_up=True,
     )
     if result is None:
         return None
@@ -5517,13 +5832,14 @@ async def generate_legacy_chat_response(
                 )
                 assistant_sent_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
         except ValueError:
-            await matcher.finish(
-                f"这段太长了，当前中文语音最多支持 {config.tts_max_chars} 字。你可以让我读其中一小段。"
-            )
+            await matcher.finish(tts_limit_reply("这段没有生成："))
+            return None
+        except TtsCooldownError as exc:
+            await matcher.finish(str(exc))
             return None
         except Exception as exc:
             log_ai_event_error(exc, event)
-            await matcher.finish("语音生成失败了，请稍后再试。")
+            await matcher.finish(tts_failure_reply(exc))
             return None
         return ChatRuntimeResult(
             reply=reply,
@@ -5534,6 +5850,7 @@ async def generate_legacy_chat_response(
             interaction_success_eligible=result.interaction_success_eligible,
             tool_observation=result.tool_observation,
             assistant_sent_at=assistant_sent_at,
+            follow_up=result.follow_up,
         )
 
     return result
@@ -5561,13 +5878,14 @@ async def send_semantic_voice_response(
         )
         assistant_sent_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     except ValueError:
-        await matcher.finish(
-            f"语音文本太长了，当前中文语音最多支持 {config.tts_max_chars} 字。你可以让我读其中一小段。"
-        )
+        await matcher.finish(tts_limit_reply("这段没有生成："))
+        return None
+    except TtsCooldownError as exc:
+        await matcher.finish(str(exc))
         return None
     except Exception as exc:
         log_ai_event_error(exc, event)
-        await matcher.finish("语音生成失败了，请稍后再试。")
+        await matcher.finish(tts_failure_reply(exc))
         return None
     return ChatRuntimeResult(
         reply=result.reply,
@@ -5578,6 +5896,7 @@ async def send_semantic_voice_response(
         interaction_success_eligible=result.interaction_success_eligible,
         tool_observation=result.tool_observation,
         assistant_sent_at=assistant_sent_at,
+        follow_up=result.follow_up,
     )
 
 
@@ -5706,6 +6025,10 @@ async def render_chat_result(
     classifier_user_text: str = "",
 ) -> None:
     if options.semantic_voice:
+        if getattr(result, "assistant_sent_at", None):
+            record_chat_reply_for_follow_up(
+                event, result, reply_completed_at=datetime.fromisoformat(result.assistant_sent_at).timestamp(),
+            )
         update_chat_commit(
             state,
             qq_reply_sent=False,
@@ -5716,6 +6039,8 @@ async def render_chat_result(
         return
     reply_generation = current_chat_bubble_generation(chat_session_key(event))
     sent_count = await send_chat_reply_bubbles(matcher, event, result.reply, counts_as_chat=result.interaction_success_eligible)
+    if sent_count:
+        record_chat_reply_for_follow_up(event, result)
     update_chat_commit(
         state,
         qq_reply_sent=sent_count > 0,
@@ -5779,6 +6104,10 @@ async def finalize_chat_result(
         increment_private_trial(prompt_context.user_id)
         update_chat_commit(state, trial_updated=True)
     if options.semantic_voice:
+        if result.assistant_sent_at:
+            record_chat_reply_for_follow_up(
+                event, result, reply_completed_at=datetime.fromisoformat(result.assistant_sent_at).timestamp(),
+            )
         voice_text = result.voice_text if result.voice_text is not None else result.reply
         if tts_candidate_enabled:
             set_last_tts_candidate(
@@ -5803,6 +6132,8 @@ async def finalize_chat_result(
         return
     reply_generation = current_chat_bubble_generation(chat_session_key(event))
     sent_count = await send_chat_reply_bubbles(matcher, event, result.reply, counts_as_chat=result.interaction_success_eligible)
+    if sent_count:
+        record_chat_reply_for_follow_up(event, result)
     update_chat_commit(
         state,
         qq_reply_sent=sent_count > 0,
@@ -5907,6 +6238,7 @@ async def run_chat_graph_session_runtime(
             prompt_context,
             user_content,
             role_card_key=request.role_card_key,
+            allow_follow_up=True,
         )
 
     async def maybe_voice_response_node(
@@ -5930,6 +6262,7 @@ async def run_chat_graph_session_runtime(
                 time_observation=result.time_observation,
                 interaction_success_eligible=result.interaction_success_eligible,
                 tool_observation=result.tool_observation,
+                follow_up=result.follow_up,
             )
         voice_result = await send_semantic_voice_response(
             bot,
@@ -6397,10 +6730,106 @@ async def _(bot: Bot, event: GroupMessageEvent) -> None:
     )
 
 
+@asr_status_cmd.handle()
+async def _(event: MessageEvent, matcher: Matcher) -> None:
+    await require_owner(event, matcher)
+    lines = await asyncio.to_thread(local_asr_status_lines, getattr(config, "enable_qq_voice_recognition", False))
+    await matcher.finish("\n".join(lines))
+
+
+@weather_location_cmd.handle()
+async def handle_weather_location(event: MessageEvent, matcher: Matcher, arg=CommandArg()) -> None:
+    if not isinstance(event, PrivateMessageEvent) or not is_owner(config, event):
+        await matcher.finish("天气地点只能由主人在私聊中查看或切换。")
+        return
+    try:
+        reply = await asyncio.to_thread(weather_location_command, config, arg.extract_plain_text())
+    except (WeatherLocationError, OSError):
+        await matcher.finish("天气地点设置暂时无法读取或保存，请检查本地设置后重试。")
+        return
+    await matcher.finish(reply)
+
+
+@video_status_cmd.handle()
+async def _(event: MessageEvent, matcher: Matcher) -> None:
+    await require_owner(event, matcher)
+    enabled = getattr(config, "enable_qq_video_recognition", False)
+    await matcher.finish("\n".join([
+        "QQ 视频理解：" + ("开启" if enabled else "关闭"),
+        "范围：主人私聊，每条消息一个视频，最多5分钟 / 100 MB。",
+        "台词：SenseVoiceSmall INT8，CPU，自动识别语言。",
+        f"画面：沿用该账号的视觉模型，按时间抽取{QQ_VIDEO_MAX_FRAMES}张画面。",
+        "视频材料和回复沿用该账号的角色卡与聊天记忆。",
+        "诊断日志：logs/qq-video.jsonl；视频和抽帧临时副本用后清理。",
+    ]))
+
+
+async def handle_private_video(bot: Bot, event: MessageEvent, matcher: Matcher) -> None:
+    if not isinstance(event, PrivateMessageEvent) or not is_owner(config, event):
+        return
+    if not getattr(config, "enable_qq_video_recognition", False):
+        await matcher.finish("视频理解目前没有开启，请先用文字告诉我。")
+        return
+    await check_access(event, matcher)
+    scope = conversation_scope(event)
+    if scope.configuration_error:
+        await matcher.finish(INVALID_PERSONA_MESSAGE)
+        return
+    max_frames = QQ_VIDEO_MAX_FRAMES if config.enable_vision else 0
+
+    async def describe_frames(urls):
+        return await describe_images(replace(config, vision_max_images=max_frames), urls,
+                                     role_card_key=scope.role_card_key)
+
+    try:
+        async with video_turn(event):
+            # Media preparation is bounded; a failure never writes a chat turn.
+            try:
+                async with asyncio.timeout(240):
+                    video_input = await normalize_video_event(
+                        bot, event, describe_frames=describe_frames, max_frames=max_frames,
+                    )
+            except TimeoutError:
+                raise QQVideoError("video_processing_timeout") from None
+            if video_input is not None:
+                with video_evidence_scope(video_input.evidence):
+                    await handle_chat(bot, video_input.event, matcher)
+    except QQVideoError as exc:
+        log_background_error(RuntimeError("qq_video:" + str(exc)), event)
+        await matcher.finish(video_failure_reply(str(exc)))
+
+
 @private_chat.handle()
 async def _(bot: Bot, event: MessageEvent, matcher: Matcher) -> None:
+    if event_has_video(event):
+        await handle_private_video(bot, event, matcher)
+        return
+    if isinstance(event, PrivateMessageEvent):
+        # Text sent immediately after a video must see its completed chat turn.
+        await wait_for_video_turn(event)
     if isinstance(event, PrivateMessageEvent):
         bump_chat_bubble_generation(chat_session_key(event))
+    if event_has_record(event):
+        if not isinstance(event, PrivateMessageEvent) or not is_owner(config, event):
+            return
+        if not getattr(config, "enable_qq_voice_recognition", False):
+            await matcher.finish("语音识别目前没有开启，请先用文字告诉我。")
+            return
+        await check_access(event, matcher)
+        if conversation_scope(event).configuration_error:
+            await matcher.finish(INVALID_PERSONA_MESSAGE)
+            return
+        try:
+            voice_event = await transcribe_owner_event(bot, event)
+        except QQVoiceError as exc:
+            log_background_error(RuntimeError("qq_asr:" + str(exc)), event)
+            await matcher.finish(voice_failure_reply(str(exc)))
+            return
+        if voice_event is not None:
+            # Preserve identity/time and use ordinary persona, memory and reply
+            # flow. Incoming speech never dispatches administrative commands.
+            await handle_chat(bot, voice_event, matcher)
+        return
     text = clean_text(event)
     if (
         isinstance(event, PrivateMessageEvent)
@@ -7761,6 +8190,7 @@ async def _collect_system_voice_evidence(
     service_ok: bool | None = None
     model_loaded: bool | None = None
     language = ""
+    provider = ""
     local_probe_count = 0
     if config.enable_tts and service_is_loopback:
         local_probe_count = 1
@@ -7772,6 +8202,7 @@ async def _collect_system_voice_evidence(
         loaded = voice_status.get("loaded")
         model_loaded = loaded if isinstance(loaded, bool) else None
         language = str(voice_status.get("language") or "")
+        provider = str(voice_status.get("provider") or "")
 
     return (
         VoiceZoneEvidence(
@@ -7782,6 +8213,7 @@ async def _collect_system_voice_evidence(
             service_is_loopback=service_is_loopback,
             service_reachable=service_reachable,
             language=language,
+            provider=provider,
             recent_candidate_present=get_last_tts_candidate() is not None,
             recent_generation_observation_present=bool(
                 observation.get("voice_generation_succeeded")
@@ -9209,6 +9641,7 @@ async def _(matcher: Matcher) -> None:
                 "账号、固定人物、模型与音色：本地 Web 的“配置”页统一查看。",
                 "状态与排障：/状态 · /诊断 · /最近错误",
                 "配置与能力：/配置状态 · /配置详情 [分类] · /查看角色卡 · /视觉状态 · /语音状态",
+                "天气地点：/天气地点 · /天气地点 地点名称（仅主人私聊，重启后保留）",
                 "记忆索引：/记忆状态 · /RAG状态 · /记忆检索 查询内容 · /重建记忆索引",
                 "长期记忆：/添加事实记忆 内容 · /添加偏好记忆 内容 · /查看长期记忆 · /删除长期记忆 记忆ID",
                 "会话摘要：/摘要状态 · /查看摘要 · /查看空窗摘要 · /压缩当前会话",

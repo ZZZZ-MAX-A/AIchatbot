@@ -46,6 +46,7 @@ class BilibiliContextRuntimeTests(unittest.IsolatedAsyncioTestCase):
             "format_semantic_memory_context": lambda hits: "QQ_RAG_RESULT",
             "consume_topic_switch_hint": lambda key: "", "build_history": Mock(return_value=deepcopy(original)),
             "qq_bilibili_background": background, "conversation_scope": lambda event: "VERIFIED_SCOPE",
+            "qq_bilibili_capabilities": Mock(return_value=("", {"status": "not_bound"})),
             "rule_reminder_context": lambda key: "", "log_background_error": Mock(),
             "current_message_identity_context": lambda event: "CURRENT_QQ_IDENTITY",
         }
@@ -102,6 +103,35 @@ class BilibiliContextRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(configured.bilibili_background_qq_ratio, 0.15)
         self.assertEqual(configured.max_context_messages, 40)
         self.assertEqual(configured.max_session_summaries_in_context, 1)
+
+    async def test_current_capabilities_reach_prompt_after_hot_history_without_changing_qq_rules(self):
+        ns, event, original = self.fixture()
+        ns["qq_bilibili_capabilities"].return_value = (
+            "CURRENT_BILIBILI_ABILITIES", {"status": "included", "qq_direct_platform_tools_available": False,
+                                            "qq_browse_intent_tools": "per_turn"})
+        result = await ns["build_chat_prompt_context"](event, "private:owner", "你能在B站做什么",
+                                                       semantic_voice=False, has_image_context=False)
+        self.assertEqual(result.history[2:4], original[1:])
+        self.assertEqual(result.history[-2], {"role": "system", "content": "CURRENT_BILIBILI_ABILITIES"})
+        self.assertEqual(result.history[-1]["content"], "CURRENT_QQ_IDENTITY")
+        self.assertFalse(result.bilibili_memory_status["capabilities"]["qq_direct_platform_tools_available"])
+        self.assertEqual(result.bilibili_memory_status["capabilities"]["qq_browse_intent_tools"], "per_turn")
+
+    async def test_capability_failure_preserves_history_and_ordinary_background(self):
+        ns, event, original = self.fixture()
+        ns["qq_bilibili_capabilities"].side_effect = RuntimeError("PRIVATE_STATE")
+        result = await ns["build_chat_prompt_context"](event, "session", "query",
+                                                       semantic_voice=False, has_image_context=False)
+        self.assertEqual(result.history[2:4], original[1:])
+        self.assertEqual(result.bilibili_memory_status["status"], "included")
+        self.assertEqual(result.bilibili_memory_status["capabilities"], {"status": "unavailable"})
+
+    async def test_group_and_non_owner_do_not_get_private_platform_capabilities(self):
+        for private, owner in ((False, True), (True, False)):
+            ns, event, _ = self.fixture(private=private, owner=owner)
+            await ns["build_chat_prompt_context"](event, "session", "query",
+                                                  semantic_voice=False, has_image_context=False)
+            ns["qq_bilibili_capabilities"].assert_not_called()
 
 
 if __name__ == "__main__":

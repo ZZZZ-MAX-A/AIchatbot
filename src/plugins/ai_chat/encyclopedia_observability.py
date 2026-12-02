@@ -93,7 +93,7 @@ def build_encyclopedia_turn_log(
     row = {
         "time": (occurred_at or datetime.now(BEIJING_TIME)).astimezone(BEIJING_TIME).isoformat(timespec="seconds"),
         "component": "public_encyclopedia", "trace": trace,
-        "persona": _enum(role_card_key, {"aike", "linyin"}, "other"),
+        "persona": _enum(role_card_key, {"aike", "linyin", "xiaoling"}, "other"),
         "mode": _enum(observation.get("encyclopedia_mode"), {"model_tool", "prefetch", "unavailable"}),
         "trigger": _enum(observation.get("encyclopedia_trigger"), {"direct_command", "direct_question", "automatic_plan", "model_tool", "local_skip"}, "none"),
         "policy": _enum(observation.get("encyclopedia_policy_reason"), {"ready", "not_allowed", "disabled_by_config", "unsupported_route", "incomplete_configuration"}, "not_evaluated"),
@@ -110,7 +110,7 @@ def build_encyclopedia_turn_log(
         "lookup_total_ms": _number(observation.get("encyclopedia_elapsed_ms")),
         "chat_requests": _number(observation.get("encyclopedia_chat_requests"), 2),
         "chat_ms": _number(observation.get("encyclopedia_chat_ms")),
-        "chat_route": _enum(observation.get("encyclopedia_chat_route"), {"legacy", "persona"}),
+        "chat_route": _enum(observation.get("encyclopedia_chat_route"), {"legacy", "persona", "xiaoling_dad"}),
         "chat_provider": _enum(observation.get("encyclopedia_chat_provider"), {"openai", "ollama"}),
         "reply_status": reply_status, "reply_chars": min(len(reply_text), 100_000),
         "reply_uncertainty_cue": bool(_UNCERTAIN_REPLY.search(reply_text)),

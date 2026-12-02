@@ -1,7 +1,7 @@
 import re
 from datetime import datetime, timezone
 
-from .database import connect, connect_read_only, current_database_path, ensure_database, utc_now
+from .database import archive_messages, connect, connect_read_only, current_database_path, ensure_database, utc_now
 from .gap_scene_summaries import clear_all_gap_scene_summaries, clear_gap_scene_summaries, format_gap_scene_context
 from .summaries import format_summary_context, summary_stats
 from .memory_time import parse_memory_time
@@ -158,8 +158,11 @@ def append_message(
     group_id: str | None = None,
     *,
     occurred_at: str | None = None,
+    delivered_at: str | None = None,
 ) -> None:
-    instant = parse_memory_time(occurred_at)
+    delivery = parse_memory_time(delivered_at) if role == "assistant" else None
+    instant = delivery or parse_memory_time(occurred_at)
+    time_kind = "proactive_sent" if delivery else "platform_sent" if instant and role == "user" else None
     ensure_database()
     with connect() as connection:
         connection.execute(
@@ -177,7 +180,7 @@ def append_message(
             """,
             (session_key, message_type, user_id, group_id, role, content, utc_now(),
              instant.astimezone(timezone.utc).isoformat(timespec="seconds") if instant else None,
-             "platform_sent" if instant and role == "user" else None),
+             time_kind),
         )
 
 
@@ -215,15 +218,19 @@ def last_message_created_at(session_key: str) -> str | None:
     return str(value)
 
 
-def clear_session(session_key: str) -> None:
+def clear_session(session_key: str, *, preserve_history: bool = False) -> None:
     """Clear transient context while preserving formal session summaries.
 
-    This removes recent raw messages and gap-scene summaries for the session.
+    A topic switch archives raw messages. Explicit resets clear raw history.
     Rows in ``session_summaries`` are intentionally left unchanged and remain
     available to ``build_history`` as historical context.
     """
     ensure_database()
     with connect() as connection:
+        if preserve_history:
+            archive_messages(connection, session_key)
+        else:
+            connection.execute("DELETE FROM archived_messages WHERE session_key = ?", (session_key,))
         connection.execute("DELETE FROM messages WHERE session_key = ?", (session_key,))
     clear_gap_scene_summaries(session_key)
 
@@ -232,6 +239,7 @@ def clear_all_sessions() -> None:
     ensure_database()
     with connect() as connection:
         connection.execute("DELETE FROM messages")
+        connection.execute("DELETE FROM archived_messages")
     clear_all_gap_scene_summaries()
 
 

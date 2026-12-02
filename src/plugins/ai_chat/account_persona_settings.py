@@ -112,7 +112,7 @@ def _completion(config, card, completion_route="auto", reasoning_effort=None):
     try:
         route = resolve_chat_completion_route(config, card, completion_route=completion_route)
         model = _model(route.model, provider=route.provider,
-                      source="PERSONA_LLM_*" if route.source == "persona" else "AIKE_LLM_*",
+                      source=f"{route.configuration_prefix}_LLM_*",
                       base_url=route.base_url, api_key=route.api_key, timeout=route.timeout_seconds,
                       configured=route.configured, errors=route.configuration_errors)
         effort = resolve_chat_reasoning_effort(config, route, override=reasoning_effort)
@@ -122,7 +122,8 @@ def _completion(config, card, completion_route="auto", reasoning_effort=None):
         ))
         return model
     except (RuntimeError, ValueError):
-        return _model(source="PERSONA_LLM_*", errors=["incomplete_chat_route"])
+        source = "XIAOLING_DAD_LLM_*" if card == "xiaoling" else "PERSONA_LLM_*"
+        return _model(source=source, errors=["incomplete_chat_route"])
 
 
 def _vision(config, scope):

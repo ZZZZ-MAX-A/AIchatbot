@@ -1,7 +1,7 @@
 """Submit at most one validated preview result to the pinned Bilibili owner."""
 from __future__ import annotations
 
-from .bilibili_browse import BV, share_draft, validate_summary
+from .bilibili_browse import BV, share_draft, validate_summary, validate_content_evidence
 from .bilibili_connector import BilibiliConnectorError, BilibiliDuplicateDelivery, BilibiliShareLimit
 
 
@@ -21,13 +21,7 @@ def share_one(account, binding, report: dict, *, dry_run: bool = True, history_w
             if result["url"] != url or candidates[bvid]["url"] != url:
                 raise ValueError()
             evidence = result["evidence"]
-            verified_pages = {p["page"] for p in evidence["pages"]
-                              if p["status"] == "available" and p.get("identity_verified") is True}
-            if (evidence["basis"] != "subtitles" or not evidence["segments"] or not evidence["pages"] or
-                    not verified_pages or any(s["page"] not in verified_pages for s in evidence["segments"]) or
-                    any(p["status"] == "error" for p in evidence["pages"]) or
-                    any(p.get("identity_verified") is not True for p in evidence["pages"] if p["status"] == "available")):
-                raise ValueError()
+            validate_content_evidence(evidence, bvid=bvid)
             summary = validate_summary(result["summary"], evidence)
             if summary["content_alignment"] != "consistent" or summary["worth_sharing"] is not True:
                 raise ValueError()
@@ -35,7 +29,7 @@ def share_one(account, binding, report: dict, *, dry_run: bool = True, history_w
             if result["draft"] != draft or not draft or len(draft) > 300:
                 raise ValueError()
         except (KeyError, TypeError, ValueError, BilibiliConnectorError):
-            raise BilibiliConnectorError("分享结果、字幕引用或规范链接复核失败，未发送私信") from None
+            raise BilibiliConnectorError("分享结果、内容依据或规范链接复核失败，未发送私信") from None
         # Stable across rounds and wording changes; the connector hashes the owner pair as well.
         try:
             sent = account.send_private_message(binding, draft, dry_run=dry_run, delivery_key="video-share-v1:" + bvid)

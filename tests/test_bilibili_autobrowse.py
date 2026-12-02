@@ -170,7 +170,7 @@ class AutoBrowseTests(unittest.TestCase):
     def test_default_bounds_and_invalid_config_fail_without_network(self):
         self.assertEqual(self.policy.max_rounds_per_day, 6)
         self.assertEqual(self.policy.max_selected, 1)
-        self.assertEqual((self.policy.min_interval_minutes, self.policy.max_interval_minutes), (90, 180))
+        self.assertEqual((self.policy.min_interval_minutes, self.policy.max_interval_minutes), (45, 45))
         for changes in ({"min_interval_minutes": 0}, {"max_selected": 3}, {"per_source": 10}, {"max_rounds_per_day": True}):
             with self.assertRaises(ValueError):
                 BrowsePolicy(**changes).validate()
@@ -184,7 +184,7 @@ class AutoBrowseTests(unittest.TestCase):
         result = self.run_once(execute, send=True)
         self.assertEqual(result["status"], "waiting")
         self.assertEqual(execute.call_count, 1)
-        self.assertEqual(self.store.state()["next_due"], NOW + 90 * 60)
+        self.assertEqual(self.store.state()["next_due"], NOW + 45 * 60)
 
     def test_quiet_hours_do_not_browse_or_share(self):
         self.now = datetime(2026, 10, 22, 17, 0, tzinfo=timezone.utc).timestamp()  # Next day 01:00.
@@ -205,19 +205,91 @@ class AutoBrowseTests(unittest.TestCase):
         for n in range(6):
             self.assertIsNotNone(self.store.begin_round(NOW + n, self.policy, NOW + 10000))
         self.assertIsNone(self.store.begin_round(NOW + 10, self.policy, NOW + 10000))
-        self.assertEqual(self.store.today(NOW)["rounds"], 6)
+        self.assertEqual(self.store.today(NOW)["rounds"], 0)
+        self.assertEqual(self.store.today(NOW)["attempts"], 6)
         self.assertEqual(self.store.today(NOW)["unfinished_rounds"], 6)
         self.assertEqual(self.store.today(NOW)["unknown_usage"], 6)
         self.assertIsNotNone(self.store.begin_round(NOW + 86400, self.policy, NOW + 90000))
 
     def test_daily_limit_schedules_tomorrow_without_catchup(self):
         for _ in range(6):
-            self.store.begin_round(NOW, self.policy, NOW)
+            key, _ = self.store.begin_round(NOW, self.policy, NOW)
+            self.store.finish_round(key, NOW, {"status": "ok"})
         execute = MagicMock()
         result = self.run_once(execute)
         self.assertEqual(result["status"], "daily_round_limit")
         self.assertGreater(result["next_due"], NOW + 12 * 3600)
         execute.assert_not_called()
+
+    def test_failures_do_not_spend_success_budget_but_keep_usage_and_backoff(self):
+        for status in ("error", "blocked", "cancelled", "delivery_failed_or_unknown", "error", "error", "blocked"):
+            key, _ = self.store.begin_round(NOW, self.policy, NOW)
+            self.store.finish_round(key, NOW, {"status": status, "usage": [{"total_tokens": 10}]})
+        today = self.store.today(NOW)
+        self.assertEqual((today["rounds"], today["attempts"], today["failed_rounds"]), (0, 7, 7))
+        self.assertEqual(today["known_tokens"], 70)
+        result = self.run_once(MagicMock(return_value={"status": "blocked"}))
+        self.assertEqual(result["next_due"], NOW + 30 * 60)
+        self.assertEqual(self.store.today(NOW)["rounds"], 0)
+
+    def test_no_share_and_partial_success_spend_budget(self):
+        for status, delivery in (("ok", "no_eligible_video"), ("partial", "cooldown"), ("ok", "daily_limit")):
+            key, _ = self.store.begin_round(NOW, self.policy, NOW)
+            self.store.finish_round(key, NOW, {"status": status, "delivery_status": delivery})
+        self.assertEqual(self.store.today(NOW)["rounds"], 3)
+        self.assertEqual(self.store.today(NOW)["failed_rounds"], 0)
+
+    def test_restart_releases_interrupted_reservations_without_losing_cost_uncertainty(self):
+        self.store.begin_round(NOW, self.policy, NOW)
+        execute = MagicMock()
+        result = self.run_once(execute)
+        execute.assert_not_called()
+        self.assertEqual(result["next_due"], NOW + 30 * 60)
+        self.assertEqual(self.store.today(NOW)["rounds"], 0)
+        self.assertEqual(self.store.today(NOW)["failed_rounds"], 1)
+        self.assertEqual(self.store.today(NOW)["unknown_usage"], 1)
+        self.assertEqual(self.store.recent_rounds()[0]["status"], "interrupted")
+
+    def test_old_failed_attempt_cap_restores_normal_interval_without_immediate_browse(self):
+        for status in ("error", "error", "blocked", "error", "blocked", "ok"):
+            key, _ = self.store.begin_round(NOW, self.policy, NOW)
+            self.store.finish_round(key, NOW, {"status": status})
+        self.store.update_state(next_due=NOW + 86400, phase="waiting")
+        execute = MagicMock()
+        result = self.run_once(execute)
+        execute.assert_not_called()
+        self.assertEqual(result["next_due"], NOW + 45 * 60)
+        self.assertEqual(self.store.today(NOW)["rounds"], 1)
+        # Subsequent starts must preserve the persisted schedule.
+        self.now += 600
+        self.assertEqual(self.run_once(execute)["next_due"], NOW + 45 * 60)
+
+    def test_recent_rounds_are_scoped_bounded_read_only_and_have_actual_outcomes(self):
+        for n in range(8):
+            key, _ = self.store.begin_round(NOW + n, self.policy, NOW)
+            self.store.finish_round(key, NOW + n, {"status": "error", "delivery_status": "not_confirmed",
+                "browse_counts": {"understood": 0, "processed": 1, "private_field": "PRIVATE"}})
+        other = AutoBrowseStore(self.store.home, "b" * 64)
+        other.begin_round(NOW + 100, self.policy, NOW)
+        before = self.store.path.read_bytes()
+        rows = self.store.recent_rounds(100)
+        self.assertEqual(len(rows), 6)
+        self.assertEqual(rows[0]["started"], NOW + 7)
+        self.assertEqual(rows[0]["delivery_status"], "not_confirmed")
+        self.assertEqual(rows[0]["browse_counts"], {"understood": 0, "processed": 1})
+        self.assertEqual(self.store.path.read_bytes(), before)
+
+    def test_history_reads_legacy_schema_without_migrating(self):
+        self.store.home.mkdir(parents=True)
+        with closing(sqlite3.connect(self.store.path)) as c, c:
+            c.execute("CREATE TABLE browse_rounds(id TEXT,scope TEXT,day TEXT,started REAL,completed REAL,"
+                      "status TEXT,model_calls INTEGER,known_tokens INTEGER,unknown_usage INTEGER)")
+            c.execute("INSERT INTO browse_rounds VALUES('legacy',?,'2026-10-22',?,?,'ok',2,123,0)",
+                      (self.store.scope, NOW, NOW + 2))
+        before = self.store.path.read_bytes()
+        self.assertEqual(self.store.recent_rounds()[0]["status"], "ok")
+        self.assertEqual(self.store.today(NOW)["rounds"], 1)
+        self.assertEqual(self.store.path.read_bytes(), before)
 
     def test_seen_selection_advances_refresh_index_and_expires_after_seven_days(self):
         execute = MagicMock(return_value={"status": "ok", "seen_bvids": [BV], "usage": []})
@@ -231,16 +303,20 @@ class AutoBrowseTests(unittest.TestCase):
         execute = MagicMock(side_effect=RuntimeError("PRIVATE_ERROR_DETAILS"))
         result = self.run_once(execute)
         self.assertEqual(result["status"], "error")
-        self.assertGreaterEqual(result["next_due"], NOW + 240 * 60)
+        self.assertEqual(result["next_due"], NOW + 30 * 60)
         self.assertEqual(self.store.today(NOW)["unknown_usage"], 1)
         self.assertNotIn("PRIVATE_ERROR_DETAILS", json.dumps(self.store.state()))
         execute.assert_called_once()
+
+    def test_error_backoff_can_be_shorter_than_normal_browse_interval(self):
+        self.assertEqual(self.policy.next_round(NOW, error=True, rng=self.rng), NOW + 30 * 60)
 
     def test_store_and_status_read_only_when_absent(self):
         self.assertEqual(self.store.state(), {})
         self.assertFalse(self.store.is_running())
         self.assertEqual(self.store.today(NOW)["rounds"], 0)
         self.assertEqual(self.store.seen(NOW), set())
+        self.assertEqual(self.store.recent_rounds(), [])
         self.assertFalse(self.store.home.exists())
 
     def test_process_lock_blocks_second_worker_and_stop_is_scoped_to_running_session(self):
@@ -289,10 +365,33 @@ class AutoBrowseTests(unittest.TestCase):
         journal = NS(update=lambda data: diary.update(HistoryScope(self.store.scope), data))
         return fixture, model, diary, journal
 
-    def execute_fixture(self, *, send=True, stop=False, quota=False):
+    def execute_fixture(self, *, send=True, stop=False, quota=False, intent=False, cancel_intent=False, search_blocked=False):
         fixture, model, diary, journal = self.browser_fixture()
         history = MagicMock()
+        history.scope = HistoryScope(self.store.scope)
         history.record_share.return_value = {"status": "saved"}
+        if intent:
+            import httpx
+            from src.bilibili_intents import BrowseIntentStore
+            intents = BrowseIntentStore(self.store.home, self.store.scope)
+            task = intents.arrange('测试主题', '主人明确安排', 'owner', now=NOW)
+            original_api, original_ask = fixture.api, model.ask
+            def api(request):
+                if request.url.path.endswith('/search/type'):
+                    data = {'v_voucher': 'PRIVATE_VOUCHER'} if search_blocked else {
+                        'result': [{'type': 'video', 'bvid': BV, 'title': '测试主题'}]}
+                    return httpx.Response(200, json={'code': 0, 'data': data})
+                return original_api(request)
+            def ask(task_name, data):
+                self.assertEqual(data['browse_intent']['topic'], '测试主题')
+                result = original_ask(task_name, data)
+                if task_name == 'summarize':
+                    result['intent_match'] = True
+                    if cancel_intent:
+                        intents.cancel(task['intent_id'], now=NOW)
+                return result
+            fixture.account_http._transport = httpx.MockTransport(api)
+            model.ask = ask
         browser_context = MagicMock()
         browser_context.__enter__.return_value = fixture.browser
         if quota:
@@ -324,6 +423,22 @@ class AutoBrowseTests(unittest.TestCase):
         fixture.account.send_private_message.assert_called_once()
         self.assertIn("觉得这段讲解挺有意思\nhttps://www.bilibili.com/video/", fixture.account.send_private_message.call_args.args[1])
         history.record_share.assert_called_once()
+
+    def test_qq_intent_is_consumed_by_real_browse_pipeline_without_extra_model_call(self):
+        from src.bilibili_intents import BrowseIntentStore
+        result, fixture, _ = self.execute_fixture(intent=True, send=False)
+        self.assertEqual(result['status'], 'ok')
+        self.assertEqual(BrowseIntentStore(self.store.home, self.store.scope).pending(now=NOW), [])
+        fixture.account.send_private_message.assert_not_called()
+
+    def test_intent_cancelled_during_understanding_does_not_send_targeted_share(self):
+        result, fixture, _ = self.execute_fixture(intent=True, cancel_intent=True)
+        fixture.account.send_private_message.assert_not_called()
+        self.assertEqual(result['delivery_status'], 'no_eligible_video')
+
+    def test_search_verification_uses_existing_blocked_round_backoff(self):
+        result, _, _ = self.execute_fixture(intent=True, search_blocked=True, send=False)
+        self.assertEqual(result['status'], 'blocked')
 
     def test_daily_share_limit_keeps_browsing_and_updating_journal(self):
         result, fixture, history = self.execute_fixture(quota=True)
@@ -357,7 +472,7 @@ class AutoBrowseTests(unittest.TestCase):
                 BINDING, NS(), self.policy, send=True, refresh_index=fresh,
                 seen_bvids=seen, should_stop=stop, home=self.store.home))
         self.assertEqual(result["status"], "error")
-        self.assertGreaterEqual(result["next_due"], NOW + 240 * 60)
+        self.assertEqual(result["next_due"], NOW + 30 * 60)
         manager_class.return_value.open.assert_called_once_with(wait_for_controller=True)
         memory.assert_not_called()
         model.assert_not_called()

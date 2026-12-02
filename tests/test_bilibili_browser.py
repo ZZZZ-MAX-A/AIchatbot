@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from src.bilibili_browser import (
-    BrowserCDP, LOGIN_URL, MAX_BYTES, NAV_URL, PersistentBrowser,
+    BrowserCDP, BrowserCommandError, LOGIN_URL, MAX_BYTES, NAV_URL, PersistentBrowser,
     account_status, debugger_url, profile_lock,
 )
 from src.bilibili_connector import BilibiliBinding, BilibiliConnectorError
@@ -111,6 +111,34 @@ class PersistentBrowserTests(unittest.TestCase):
         self.assertFalse(result["account_verified"])
         launch.assert_not_called()
         cdp.assert_called_once_with(self.browser.profile)
+
+    def test_network_configuration_is_explicit_local_and_strict(self):
+        self.assertEqual(self.browser.network_flags(), [])
+        path = self.home / "browser-network.json"
+        path.write_text('{"version":1,"proxy_mode":"direct"}', encoding="utf-8")
+        self.assertEqual(self.browser.network_flags(), ["--no-proxy-server"])
+        path.write_text('{"version":1,"proxy_mode":"system"}', encoding="utf-8")
+        self.assertEqual(self.browser.network_flags(), [])
+        for value in ('[]', '{"version":true,"proxy_mode":"direct"}', '{"version":1,"proxy_mode":"private"}',
+                      '{"version":1,"proxy_mode":"direct","server":"private"}'):
+            path.write_text(value, encoding="utf-8")
+            with self.assertRaises(BilibiliConnectorError):
+                self.browser.network_flags()
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows Edge launch")
+    def test_direct_route_can_restart_dedicated_browser_minimized_without_login_navigation(self):
+        path = self.home / "browser-network.json"
+        path.write_text('{"version":1,"proxy_mode":"direct"}', encoding="utf-8")
+        ready = MagicMock()
+        with patch("src.bilibili_browser.BrowserCDP", side_effect=[BilibiliConnectorError("not-open"), ready]), \
+             patch("src.bilibili_browser.edge_executable", return_value=Path("C:/fixture/msedge.exe")), \
+             patch("src.bilibili_browser.subprocess.Popen") as launch:
+            self.browser.open(minimized=True)
+        args = launch.call_args.args[0]
+        self.assertIn("--no-proxy-server", args)
+        self.assertIn("--start-minimized", args)
+        self.assertEqual(args[-1], "about:blank")
+        self.assertEqual(launch.call_args.kwargs["startupinfo"].wShowWindow, 7)
 
     @unittest.skipUnless(sys.platform == "win32", "Windows Edge launch")
     def test_launch_uses_persistent_default_profile_and_visible_manual_login(self):
@@ -266,13 +294,32 @@ class BrowserCDPTests(unittest.TestCase):
             if method == "Network.getResponseBody":
                 return {"body": body, "base64Encoded": encoded}
             return {}
-        with patch.object(self.browser, "call", side_effect=call):
+        def send(method, params=None, session=None):
+            call(method, params, session)
+            return 100
+        with patch.object(self.browser, "call", side_effect=call), \
+             patch.object(self.browser, "send_command", side_effect=send):
             return self.browser.account_response()
+
+    def test_protocol_error_retains_only_safe_method_and_numeric_code(self):
+        self.browser.socket.recv.return_value = json.dumps({"id": 1, "error": {"code": -32000, "message": "private-url-cookie"}})
+        with self.assertRaises(BrowserCommandError) as caught:
+            self.browser.call("Page.navigate")
+        self.assertEqual((caught.exception.method, caught.exception.failure, caught.exception.code),
+                         ("Page.navigate", "rejected", -32000))
+        self.assertNotIn("private", repr(caught.exception.__dict__))
+
+    def test_account_response_is_processed_without_navigation_rpc_completion(self):
+        self.account('{"code":-101}')
+        # The fixture emits network events, but deliberately never emits the
+        # navigation command's response. The verified body still arrives.
+        self.assertEqual(sum(name == "Page.navigate" for name, _, _ in self.calls), 1)
 
     def test_account_read_uses_default_context_and_closes_temporary_tab(self):
         result = self.account('{"code":-101}')
         self.assertEqual(result, (200, {}, b'{"code":-101}'))
-        self.assertEqual(self.calls[0], ("Target.createTarget", {"url": "about:blank"}, None))
+        self.assertEqual(self.calls[0], ("Target.createTarget",
+            {"url": "about:blank", "background": True, "hidden": True, "focus": False}, None))
         self.assertEqual(self.calls[-1], ("Target.closeTarget", {"targetId": "tab"}, None))
         self.assertEqual(sum(name == "Page.navigate" for name, _, _ in self.calls), 1)
         self.assertFalse(any("Cookie" in name or "BrowserContext" in name for name, _, _ in self.calls))

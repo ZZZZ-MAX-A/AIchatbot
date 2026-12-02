@@ -19,7 +19,9 @@ _ERROR_TYPES = frozenset({
     "RateLimitError", "InternalServerError", "UnprocessableEntityError",
     "HTTPStatusError", "ConnectError", "ReadError", "ReadTimeout", "ConnectTimeout",
     "WriteTimeout", "PoolTimeout", "RemoteProtocolError", "ValueError", "RuntimeError",
-    "JSONDecodeError", "CancelledError",
+    "JSONDecodeError", "CancelledError", "WriteError", "CloseError", "ProxyError",
+    "ConnectionResetError", "ConnectionRefusedError", "ConnectionAbortedError",
+    "SSLError", "SSLCertVerificationError", "gaierror", "OSError",
 })
 
 
@@ -170,7 +172,7 @@ def sanitise_query_runs(runs) -> list[dict]:
                 "candidate_index", "elapsed_ms", "http_status", "response_bytes", "page_count",
                 "usable_pages", "search_results")}
             entry.update(
-                phase=_enum(event.get("phase"), {"exact", "search", "search_page"}),
+                phase=_enum(event.get("phase"), {"exact", "search", "search_page", "article"}),
                 outcome=_enum(event.get("outcome"), {"running", "completed", "error", "cancelled"}),
                 error_type=_enum(event.get("error_type"), _ERROR_TYPES, ""),
                 response_kind=_enum(event.get("response_kind"), {"object", "list", "invalid_json", "unsupported", "api_error"}, "unreported"),
@@ -191,12 +193,15 @@ def sanitise_model_requests(requests) -> list[dict]:
             continue
         row = {name: _integer(raw.get(name)) for name in (
             "elapsed_ms", "max_tokens", "content_chars", "reasoning_chars", "tool_calls",
-            "prompt_tokens", "completion_tokens", "total_tokens", "reasoning_tokens", "http_status")}
+            "prompt_tokens", "completion_tokens", "total_tokens", "reasoning_tokens", "http_status",
+            "request_timeout_ms", "sdk_max_retries", "message_count", "input_text_chars")}
         row.update(
             finish_reason=_enum(raw.get("finish_reason"), {"stop", "length", "tool_calls", "content_filter", "function_call"}, "unreported"),
             tool_choice=_enum(raw.get("tool_choice"), {"auto", "none"}, "not_offered"),
             outcome=_enum(raw.get("outcome"), {"running", "completed", "error", "cancelled"}),
             error_type=_enum(raw.get("error_type"), _ERROR_TYPES, ""),
         )
+        causes = raw.get("cause_types")
+        row["cause_types"] = [_enum(cause, _ERROR_TYPES) for cause in causes[:6]] if isinstance(causes, list) else []
         result.append(row)
     return result

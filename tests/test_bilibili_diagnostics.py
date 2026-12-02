@@ -55,12 +55,46 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(row["parameter_names"], ["bvid"])
         self.assertEqual(row["body_signals"], ["风控"])
 
+    def test_owner_video_diagnostics_drop_arbitrary_protocol_metadata(self):
+        self.log.record("validation_failed", "owner_video", failure_step="owner_video_session",
+                        failure_code="owner_video_session_failed", cdp_method="private-command",
+                        cdp_failure="private-response", cdp_code=True, capture_reason="private-page",
+                        page_http_status=float("inf"), browser_error="private-cookie")
+        row = self.rows()[0]
+        self.assertEqual(row["failure_code"], "owner_video_session_failed")
+        for field in ("cdp_method", "cdp_failure", "cdp_code", "capture_reason", "page_http_status", "browser_error"):
+            self.assertNotIn(field, row)
+        self.assertNotIn("private-", self.log.path.read_text(encoding="utf-8"))
+
     def test_http_error_body_read_is_capped_and_hash_marks_prefix(self):
         with httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(412, content=b"x" * 80000))) as client:
             with self.assertRaises(BilibiliConnectorError):
                 _bounded_json(client, "https://api.bilibili.com/", diagnostics=self.log)
         self.assertEqual(self.rows()[0]["body_bytes"], 65536)
         self.assertTrue(self.rows()[0]["truncated"])
+
+    def test_summary_diagnostics_keep_only_fixed_codes_fields_and_counts(self):
+        self.log.record("validation_failed", "summary", check="summary_structure", ok=False,
+                        failure_step="summary_validation", failure_code="subtitle_quote_mismatch",
+                        claim_index=1, claim_count=2, quote_characters=12, share_characters=24,
+                        impression_characters=15, segments=10, frames=3,
+                        summary_fields=["claims", "why_share", "private-qq-message", {}],
+                        raw_summary="private-model-response", error="private-error", cookie="private-cookie")
+        row = self.rows()[0]
+        self.assertEqual(row["failure_code"], "subtitle_quote_mismatch")
+        self.assertEqual(row["failure_step"], "summary_validation")
+        self.assertEqual(row["summary_fields"], ["why_share", "claims"])
+        self.assertEqual(row["claim_index"], 1)
+        self.assertEqual(row["quote_characters"], 12)
+        self.assertEqual(row["share_characters"], 24)
+        self.assertEqual(row["impression_characters"], 15)
+        self.assertNotIn("private-", self.log.path.read_text(encoding="utf-8"))
+        self.log.record("validation_failed", "summary", failure_step="private-step", failure_code="private-code",
+                        summary_fields=["private-model-field"], claim_count=float("inf"))
+        row = self.rows()[-1]
+        for key in ("failure_step", "failure_code", "claim_count"):
+            self.assertNotIn(key, row)
+        self.assertEqual(row["summary_fields"], [])
 
     def test_malformed_json_and_transport_errors_are_distinct_without_exception_text(self):
         def fail(request):

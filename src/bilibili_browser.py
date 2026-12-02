@@ -28,6 +28,16 @@ class BrowserControllerBusy(BilibiliConnectorError):
     pass
 
 
+class BrowserCommandError(BilibiliConnectorError):
+    """Protocol metadata only; never retain the browser's arbitrary error text."""
+
+    def __init__(self, method: str, failure: str, code=None):
+        super().__init__("专用浏览器未完成控制命令")
+        self.method = method
+        self.failure = failure
+        self.code = code if type(code) is int else None
+
+
 @contextmanager
 def profile_lock(path: Path):
     """OS releases the lock if a controller crashes; no stale-PID deletion."""
@@ -96,6 +106,16 @@ def debugger_url(profile: Path) -> str:
         raise BilibiliConnectorError("专用浏览器尚未启动或本机连接信息无效，请先运行 open") from None
 
 
+def hidden_target(browser) -> str:
+    """Use the bound profile without a tab-strip entry, new window or focus change.
+
+    Unsupported browsers fail closed: never retry as a visible target.
+    The creating CDP connection owns the target until explicit close/disconnect.
+    """
+    return browser.call("Target.createTarget", {"url": "about:blank", "background": True,
+                                               "hidden": True, "focus": False})["targetId"]
+
+
 class BrowserCDP:
     """Only loopback, with bounded messages and no raw protocol errors in output."""
 
@@ -154,24 +174,27 @@ class BrowserCDP:
                 continue
             if row.get("id") == identifier:
                 if "error" in row:
-                    raise BilibiliConnectorError("专用浏览器未完成控制命令")
+                    error = row["error"]
+                    raise BrowserCommandError(method, "rejected", error.get("code") if isinstance(error, dict) else None)
                 result = row.get("result", {})
                 if not isinstance(result, dict):
-                    raise BilibiliConnectorError("专用浏览器返回了无效的控制响应")
+                    raise BrowserCommandError(method, "invalid_response")
                 return result
             if "method" in row:
                 self.events.append(row)
                 self.events[:] = self.events[-500:]
-        raise BilibiliConnectorError("专用浏览器控制超时，请稍后再试")
+        raise BrowserCommandError(method, "timeout")
 
     def account_response(self) -> tuple[int, dict, bytes]:
-        target = self.call("Target.createTarget", {"url": "about:blank"})["targetId"]
+        target = hidden_target(self)
         try:
             # Omit browserContextId: use the persistent profile, not an incognito context.
             session = self.call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
             self.call("Network.enable", {"maxResourceBufferSize": MAX_BYTES, "maxTotalBufferSize": 4 * MAX_BYTES}, session)
             self.call("Page.enable", session=session)
-            self.call("Page.navigate", {"url": NAV_URL}, session)
+            # Network response events can arrive before Page.navigate completes.
+            # Consume them directly instead of waiting for the navigation RPC.
+            navigation = self.send_command("Page.navigate", {"url": NAV_URL}, session)
             deadline = time.monotonic() + 20
             responses, finished = {}, set()
             while time.monotonic() < deadline:
@@ -199,6 +222,9 @@ class BrowserCDP:
                         raise BilibiliConnectorError("账号检查响应超过读取上限")
                     return int(response["status"]), response.get("headers", {}), raw
                 row = self.receive()
+                if row and row.get("id") == navigation and "error" in row:
+                    error = row["error"]
+                    raise BrowserCommandError("Page.navigate", "rejected", error.get("code") if isinstance(error, dict) else None)
                 if row and "method" in row:
                     self.events.append(row)
             raise BilibiliConnectorError("账号检查超时；未重试，也未读取视频或字幕")
@@ -279,7 +305,24 @@ class PersistentBrowser:
         _atomic_write(self.state, json.dumps(result, ensure_ascii=False, indent=2))
         return result
 
-    def open(self, *, wait_for_controller=False):
+    def network_flags(self):
+        """Optional local routing, scoped to this dedicated Edge process only."""
+        path = self.home / "browser-network.json"
+        if not path.exists():
+            return []
+        try:
+            if path.stat().st_size > 1024:
+                raise ValueError()
+            value = json.loads(path.read_text(encoding="utf-8"))
+            if (not isinstance(value, dict) or set(value) != {"version", "proxy_mode"}
+                    or type(value["version"]) is not int or value["version"] != 1
+                    or value["proxy_mode"] not in {"system", "direct"}):
+                raise ValueError()
+        except (OSError, ValueError, TypeError):
+            raise BilibiliConnectorError("专用浏览器网络配置无效，请检查 browser-network.json") from None
+        return ["--no-proxy-server"] if value["proxy_mode"] == "direct" else []
+
+    def open(self, *, wait_for_controller=False, minimized=False):
         with controller_lock(self.lock) if wait_for_controller else profile_lock(self.lock):
             self.prepare()
             try:
@@ -293,12 +336,13 @@ class PersistentBrowser:
             executable = edge_executable()
             startup = subprocess.STARTUPINFO()
             startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            startup.wShowWindow = 1  # Interactive window is required for the user's QR login.
+            startup.wShowWindow = 7 if minimized else 1  # SW_SHOWMINNOACTIVE / SW_SHOWNORMAL.
             try:
                 process = subprocess.Popen([str(executable), "--user-data-dir=" + str(self.profile), "--profile-directory=Default",
                                             "--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1",
                                             "--no-first-run", "--no-default-browser-check",
-                                            "--autoplay-policy=user-gesture-required", LOGIN_URL],
+                                            "--autoplay-policy=user-gesture-required", *self.network_flags(),
+                                            *(["--start-minimized", "about:blank"] if minimized else [LOGIN_URL])],
                                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                            startupinfo=startup, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
             except OSError:

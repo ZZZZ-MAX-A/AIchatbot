@@ -244,6 +244,11 @@ class AiChatConfig:
     persona_llm_num_ctx: int
     persona_llm_max_tokens: int
     persona_llm_keep_alive_seconds: int
+    xiaoling_dad_llm_api_key: str = field(repr=False)
+    xiaoling_dad_llm_base_url: str
+    xiaoling_dad_llm_model: str
+    xiaoling_dad_llm_timeout_seconds: int
+    xiaoling_dad_llm_max_tokens: int
     enable_persona_vision_routing: bool
     persona_vision_role_card_keys: frozenset[str]
     persona_vision_api_key: str = field(repr=False)
@@ -406,6 +411,8 @@ class AiChatConfig:
     enable_linyin_tts: bool = False
     linyin_tts_voice: str = field(default="", repr=False)
     linyin_tts_emotion: str = field(default="", repr=False)
+    tts_model: str = "qwen-audio-3.1-tts-flash"
+    linyin_tts_model: str = "cosyvoice-v3.5-flash"
     enable_image_gen: bool = False
     image_gen_api_key: str = field(default="", repr=False)
     image_gen_base_url: str = field(default="", repr=False)
@@ -438,6 +445,9 @@ class AiChatConfig:
     bilibili_history_rag_enabled: bool = True
     bilibili_background_max_tokens: int = 1200
     bilibili_background_qq_ratio: float = 0.20
+    enable_qq_voice_recognition: bool = False
+    enable_qq_video_recognition: bool = False
+    enable_bilibili_audio_recognition: bool = False
 
 
 def load_config(environ: Mapping[str, str] | None = None) -> AiChatConfig:
@@ -571,6 +581,11 @@ def _load_config_values() -> AiChatConfig:
             "PERSONA_LLM_KEEP_ALIVE_SECONDS",
             0,
         ),
+        xiaoling_dad_llm_api_key=_env_get("XIAOLING_DAD_LLM_API_KEY", "").strip(),
+        xiaoling_dad_llm_base_url=_env_get("XIAOLING_DAD_LLM_BASE_URL", "").strip(),
+        xiaoling_dad_llm_model=_env_get("XIAOLING_DAD_LLM_MODEL", "").strip(),
+        xiaoling_dad_llm_timeout_seconds=_security_int_env("XIAOLING_DAD_LLM_TIMEOUT_SECONDS", 60),
+        xiaoling_dad_llm_max_tokens=_security_int_env("XIAOLING_DAD_LLM_MAX_TOKENS", 4096),
         enable_persona_vision_routing=_bool_env(
             "ENABLE_PERSONA_VISION_ROUTING",
             False,
@@ -870,12 +885,12 @@ def _load_config_values() -> AiChatConfig:
         owner_notification_user_cooldown_seconds=_int_env("OWNER_NOTIFICATION_USER_COOLDOWN_SECONDS", 300),
         enable_tts=_bool_env("ENABLE_TTS", False),
         tts_service_url=_env_get("TTS_SERVICE_URL", "http://127.0.0.1:7861"),
-        tts_voice=_env_get("TTS_VOICE", "zh_kelin_raw_20260625_222137"),
+        tts_voice=_env_get("TTS_VOICE", "").strip(),
         tts_emotion=_env_get("TTS_EMOTION", "affection"),
         tts_timeout_seconds=_int_env("TTS_TIMEOUT_SECONDS", 180),
         tts_max_chars=_int_env("TTS_MAX_CHARS", 260),
         tts_max_total_seconds=_int_env("TTS_MAX_TOTAL_SECONDS", 60),
-        tts_cooldown_seconds=_int_env("TTS_COOLDOWN_SECONDS", 20),
+        tts_cooldown_seconds=_int_env("TTS_COOLDOWN_SECONDS", 10),
         tts_auto_start=_bool_env("TTS_AUTO_START", True),
         tts_startup_wait_seconds=_int_env("TTS_STARTUP_WAIT_SECONDS", 45),
         user_blacklist=_csv_env("USER_BLACKLIST"),
@@ -892,6 +907,8 @@ def _load_config_values() -> AiChatConfig:
         enable_linyin_tts=_bool_env("ENABLE_LINYIN_TTS", False),
         linyin_tts_voice=_env_get("LINYIN_TTS_VOICE", "").strip(),
         linyin_tts_emotion=_env_get("LINYIN_TTS_EMOTION", "").strip(),
+        tts_model=_env_get("TTS_MODEL", "qwen-audio-3.1-tts-flash").strip(),
+        linyin_tts_model=_env_get("LINYIN_TTS_MODEL", "cosyvoice-v3.5-flash").strip(),
         enable_image_gen=_bool_env("ENABLE_IMAGE_GEN", False),
         image_gen_api_key=_env_get(
             "IMAGE_GEN_API_KEY",
@@ -929,6 +946,9 @@ def _load_config_values() -> AiChatConfig:
         image_gen_max_requests_per_hour=_security_int_env(
             "IMAGE_GEN_MAX_REQUESTS_PER_HOUR", 10
         ),
+        enable_qq_voice_recognition=_bool_env("ENABLE_QQ_VOICE_RECOGNITION", False),
+        enable_qq_video_recognition=_bool_env("ENABLE_QQ_VIDEO_RECOGNITION", False),
+        enable_bilibili_audio_recognition=_bool_env("ENABLE_BILIBILI_AUDIO_RECOGNITION", False),
         enable_qwen_space_edit=_bool_env("ENABLE_QWEN_SPACE_EDIT", False),
         qwen_space_base_url=_env_get(
             "QWEN_SPACE_BASE_URL",

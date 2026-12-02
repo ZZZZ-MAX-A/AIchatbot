@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from .chat_follow_up import FollowUpDraft
 from .sticker_intent import StickerIntent
 
 
@@ -71,3 +72,4 @@ class ChatRuntimeResult:
     interaction_success_eligible: bool = True
     tool_observation: dict[str, object] | None = None
     assistant_sent_at: str | None = None
+    follow_up: FollowUpDraft | None = field(default=None, repr=False)

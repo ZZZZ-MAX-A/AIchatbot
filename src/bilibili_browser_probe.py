@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
-from .bilibili_browser import BrowserCDP, MAX_BYTES, PersistentBrowser, account_status, profile_lock
+from .bilibili_browser import BrowserCDP, MAX_BYTES, PersistentBrowser, account_status, hidden_target, profile_lock
 from .bilibili_browse import BV, BrowseClient, integer, text
 from .bilibili_connector import BilibiliConnectorError, _atomic_write
 from .bilibili_diagnostics import DiagnosticLog, response_facts
@@ -34,8 +34,10 @@ def endpoint(url: str) -> str:
 class RequestPolicy:
     """Let the page sign its own first player GET; block writes, media and retries."""
 
-    def __init__(self, bvid: str):
+    def __init__(self, bvid: str, *, allow_frames: bool = False, allow_audio: bool = False):
         self.bvid = bvid
+        self.allow_frames = allow_frames
+        self.allow_audio = allow_audio
         self.player_requests = 0
         self.blocked = 0
 
@@ -44,11 +46,15 @@ class RequestPolicy:
         parts = urlsplit(url)
         allowed = request.get("method") in {"GET", "HEAD", "OPTIONS"}
         path = parts.path.lower()
-        if resource_type == "Media" or (parts.hostname or "").endswith(".bilivideo.com"):
+        media_host = any((parts.hostname or "").endswith(suffix) for suffix in (".bilivideo.com", ".bilivideo.cn"))
+        frame_media = self.allow_frames and media_host and parts.scheme == "https"
+        if (resource_type == "Media" or media_host) and not frame_media:
             allowed = False
-        if any(token in path for token in ("/playurl", "/history/", "/history", "/heartbeat", "/x/click-interface/")):
+        if "/playurl" in path and not ((self.allow_frames or self.allow_audio) and native_audio_endpoint(url)):
             allowed = False
-        if path.endswith((".m4s", ".mp4", ".flv", ".m3u8", ".mp3", ".aac")) or path == "/x/player/v2":
+        if any(token in path for token in ("/history/", "/history", "/heartbeat", "/x/click-interface/")):
+            allowed = False
+        if (path.endswith((".m4s", ".mp4", ".flv", ".m3u8", ".mp3", ".aac")) and not frame_media) or path == "/x/player/v2":
             allowed = False
         if endpoint(url) == "player":
             query = parse_qs(parts.query)
@@ -105,9 +111,10 @@ class NativeEvidence(BrowseClient):
         return self.captured
 
 
-def capture_player(browser: BrowserCDP, bvid: str, page: int, log: DiagnosticLog, *, timeout: float = 40) -> dict:
-    target = browser.call("Target.createTarget", {"url": "about:blank"})["targetId"]
-    policy = RequestPolicy(bvid)
+def capture_player(browser: BrowserCDP, bvid: str, page: int, log: DiagnosticLog, *, timeout: float = 40,
+                   with_frames: bool = False, with_audio: bool = False) -> dict:
+    target = hidden_target(browser)
+    policy = RequestPolicy(bvid, allow_frames=with_frames, allow_audio=with_audio)
     try:
         session = browser.call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
         browser.call("Network.enable", {"maxResourceBufferSize": MAX_BYTES, "maxTotalBufferSize": 4 * MAX_BYTES}, session)
@@ -118,7 +125,8 @@ def capture_player(browser: BrowserCDP, bvid: str, page: int, log: DiagnosticLog
         # Fetch interception must be pumped while navigation is pending.
         browser.send_command("Page.navigate", {"url": f"https://www.bilibili.com/video/{bvid}/?p={page}"}, session)
         deadline = time.monotonic() + timeout
-        responses, finished = {}, set()
+        responses, finished, audio_responses = {}, set(), {}
+        audio_requests = {}
         page_status = None
         while time.monotonic() < deadline:
             events, browser.events = browser.events, []
@@ -128,7 +136,11 @@ def capture_player(browser: BrowserCDP, bvid: str, page: int, log: DiagnosticLog
                 params = event.get("params", {})
                 method = event.get("method")
                 if method == "Fetch.requestPaused":
-                    allowed = policy.allow(params.get("request", {}), params.get("resourceType", ""))
+                    request = params.get("request", {})
+                    allowed = policy.allow(request, params.get("resourceType", ""))
+                    if with_audio and allowed and native_audio_endpoint(request.get("url", "")):
+                        if params.get("networkId"):
+                            audio_requests[params["networkId"]] = request.get("url", "")
                     browser.call("Fetch.continueRequest" if allowed else "Fetch.failRequest",
                                  {"requestId": params["requestId"], **({} if allowed else {"errorReason": "BlockedByClient"})}, session)
                 elif method == "Network.responseReceived":
@@ -138,6 +150,9 @@ def capture_player(browser: BrowserCDP, bvid: str, page: int, log: DiagnosticLog
                         page_status = int(response["status"])
                     elif stage == "player":
                         responses[params["requestId"]] = response
+                    elif with_audio and native_audio_endpoint(response.get("url", "")):
+                        if params["requestId"] in audio_requests:
+                            audio_responses[params["requestId"]] = response
                 elif method == "Network.loadingFinished":
                     finished.add(params["requestId"])
             for request_id, response in responses.items():
@@ -175,7 +190,46 @@ def capture_player(browser: BrowserCDP, bvid: str, page: int, log: DiagnosticLog
                     video = normalized_video(json.loads(value), bvid, page)
                 except (ValueError, BilibiliConnectorError):
                     return {**result, "reason": "page_identity_invalid"}
-                return {**result, "reason": "captured", "video": video, "player": payload["data"]}
+                captured = {**result, "reason": "captured", "video": video, "player": payload["data"]}
+                if with_frames or with_audio:
+                    native_page = video["pages"][0]
+                    data = payload["data"]
+                    if (data.get("bvid") != bvid or integer(data.get("aid")) != video["aid"]
+                            or integer(data.get("cid")) != native_page["cid"]):
+                        return {**result, "reason": "page_identity_invalid"}
+                    def pump():
+                        events, browser.events = browser.events, []
+                        for event in events:
+                            if event.get("sessionId") != session:
+                                continue
+                            params = event.get("params", {})
+                            if event.get("method") == "Fetch.requestPaused":
+                                request = params.get("request", {})
+                                allowed = policy.allow(request, params.get("resourceType", ""))
+                                if with_audio and allowed and params.get("networkId") and native_audio_endpoint(request.get("url", "")):
+                                    audio_requests[params["networkId"]] = request["url"]
+                                browser.call("Fetch.continueRequest" if allowed else "Fetch.failRequest",
+                                             {"requestId": params["requestId"], **({} if allowed else {"errorReason": "BlockedByClient"})},
+                                             session)
+                            elif with_audio and event.get("method") == "Network.responseReceived":
+                                response = params.get("response", {})
+                                if native_audio_endpoint(response.get("url", "")):
+                                    audio_responses[params["requestId"]] = response
+                            elif event.get("method") == "Network.loadingFinished":
+                                finished.add(params["requestId"])
+                    if with_frames:
+                        from .bilibili_visual import capture_video_frames
+                        try:
+                            captured["visual"] = capture_video_frames(browser, session, video, pump)
+                        except BilibiliConnectorError:
+                            captured["visual"] = {"status": "unavailable", "frames": [], "images": []}
+                        log.record("check", "evidence", check="visual_capture", ok=bool(captured["visual"]["frames"]),
+                                   frames=len(captured["visual"]["frames"]))
+                    if with_audio:
+                        captured["audio_source"] = capture_native_audio(browser, session, video, audio_requests, audio_responses, finished)
+                        log.record("check", "evidence", check="audio_capture", ok=bool(captured["audio_source"]),
+                                   audio_reason="source_ready" if captured["audio_source"] else "source_unavailable")
+                return captured
             row = browser.receive()
             if row and "method" in row:
                 browser.events.append(row)
@@ -186,6 +240,53 @@ def capture_player(browser: BrowserCDP, bvid: str, page: int, log: DiagnosticLog
             browser.call("Target.closeTarget", {"targetId": target}, timeout=3)
         except BilibiliConnectorError:
             pass
+
+
+def native_audio_endpoint(url):
+    parts = urlsplit(url)
+    return (parts.scheme == "https" and parts.hostname == "api.bilibili.com"
+            and parts.path in {"/x/player/wbi/playurl", "/x/player/playurl"})
+
+
+def capture_native_audio(browser, session, video, requests, responses, finished):
+    """Observe one page-native playurl; do not manufacture a second API request."""
+    from .bilibili_audio import select_native_audio
+    page = video["pages"][0]
+    identity = {"bvid": video["bvid"], "aid": video["aid"], "cid": page["cid"], "page": page["page"]}
+    for request_id, response in responses.items():
+        if request_id not in finished or int(response.get("status", 0)) != 200:
+            continue
+        request_query = parse_qs(urlsplit(requests.get(request_id, "")).query)
+        query = parse_qs(urlsplit(response.get("url", "")).query)
+        if (query != request_query or query.get("cid") != [str(page["cid"])]
+                or not (query.get("bvid") == [video["bvid"]]
+                        or query.get("avid") == [str(video["aid"])]
+                        or query.get("aid") == [str(video["aid"])])):
+            continue
+        try:
+            raw = response_bytes(browser.call("Network.getResponseBody", {"requestId": request_id}, session))
+            return select_native_audio(json.loads(raw), video, request_identity=identity)
+        except (ValueError, TypeError, BilibiliConnectorError):
+            continue
+    # Many pages embed their initial playurl result in HTML and make no XHR.
+    # Bind that result to the selected page's actual initial-state cid/p first.
+    expected = json.dumps(identity)
+    expression = """JSON.stringify((() => {
+      const e = EXPECTED, s = window.__INITIAL_STATE__, v = s?.videoData;
+      const p = v?.pages?.find(p => Number(p.page) === e.page);
+      if (!v || v.bvid !== e.bvid || Number(v.aid) !== e.aid ||
+          Number(s.cid) !== e.cid || Number(s.p) !== e.page || Number(p?.cid) !== e.cid ||
+          Number(new URL(location.href).searchParams.get('p') || 1) !== e.page) return null;
+      return window.__playinfo__ || null;
+    })())""".replace("EXPECTED", expected)
+    try:
+        snapshot = browser.call("Runtime.evaluate", {"expression": expression, "returnByValue": True}, session)
+        value = snapshot.get("result", {}).get("value")
+        if isinstance(value, str) and len(value) <= MAX_BYTES:
+            return select_native_audio(json.loads(value), video, request_identity=identity)
+    except (ValueError, TypeError, BilibiliConnectorError):
+        pass
+    return None
 
 
 def probe(manager: PersistentBrowser, bvid: str, *, page: int = 1) -> dict:

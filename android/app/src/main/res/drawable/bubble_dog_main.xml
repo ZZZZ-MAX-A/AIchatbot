@@ -1,0 +1,46 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp" android:height="33dp"
+    android:viewportWidth="48" android:viewportHeight="33">
+    <group android:translateX="0" android:translateY="0">
+        <path android:pathData="M13 7 C8 4 2 8 2 16 C1 23 5 27 10 23 L14 16Z" android:fillColor="#bd7959" android:strokeColor="#905534" android:strokeWidth="1.35" android:strokeLineCap="round" android:strokeLineJoin="round" />
+    </group>
+    <group android:translateX="0" android:translateY="0">
+        <path android:pathData="M35 7 C41 3 46 9 47 16 C48 24 44 27 39 22 L35 15Z" android:fillColor="#bd7959" android:strokeColor="#905534" android:strokeWidth="1.35" android:strokeLineCap="round" android:strokeLineJoin="round" />
+    </group>
+    <group android:translateX="0" android:translateY="0">
+        <path android:pathData="M10 12 C12 1 34 0 39 11 C43 21 36 28 24 28 C12 28 6 22 10 12Z" android:fillColor="#fff0d7" android:strokeColor="#905534" android:strokeWidth="1.35" android:strokeLineCap="round" android:strokeLineJoin="round" />
+    </group>
+    <group android:translateX="0" android:translateY="0">
+        <path android:pathData="M16 8 Q21 3 29 6 L26 11 Q23 13 19 11Z" android:fillColor="#dfab78" />
+    </group>
+    <group android:translateX="0" android:translateY="0">
+        <path android:pathData="M11 24 Q9 27 12 30 Q16 32 21 29 Q22 25 18 24Z M29 24 Q25 26 28 30 Q34 32 38 29 Q39 26 36 24Z" android:fillColor="#fff0d7" android:strokeColor="#905534" android:strokeWidth="1.15" android:strokeLineCap="round" android:strokeLineJoin="round" />
+    </group>
+    <group android:translateX="0" android:translateY="0">
+        <path android:pathData="M14 27 V29 M33 27 V29" android:strokeColor="#d78e60" android:strokeWidth="0.85" android:strokeLineCap="round" android:strokeLineJoin="round" />
+    </group>
+    <group android:translateX="0" android:translateY="0">
+        <path android:pathData="M15.25,16 a1.75,1.75 0,1 0,3.5,0 a1.75,1.75 0,1 -3.5,0 Z" android:fillColor="#624032" />
+    </group>
+    <group android:translateX="0" android:translateY="0">
+        <path android:pathData="M30.25,16 a1.75,1.75 0,1 0,3.5,0 a1.75,1.75 0,1 -3.5,0 Z" android:fillColor="#624032" />
+    </group>
+    <group android:translateX="0" android:translateY="0">
+        <path android:pathData="M16.95,15.5 a0.55,0.55 0,1 0,1.1,0 a0.55,0.55 0,1 -1.1,0 Z" android:fillColor="#ffffff" />
+    </group>
+    <group android:translateX="0" android:translateY="0">
+        <path android:pathData="M31.95,15.5 a0.55,0.55 0,1 0,1.1,0 a0.55,0.55 0,1 -1.1,0 Z" android:fillColor="#ffffff" />
+    </group>
+    <group android:translateX="0" android:translateY="0">
+        <path android:pathData="M11.3,21 a1.7,1.7 0,1 0,3.4,0 a1.7,1.7 0,1 -3.4,0 Z" android:fillColor="#efb4a0" />
+    </group>
+    <group android:translateX="0" android:translateY="0">
+        <path android:pathData="M33.3,21 a1.7,1.7 0,1 0,3.4,0 a1.7,1.7 0,1 -3.4,0 Z" android:fillColor="#efb4a0" />
+    </group>
+    <group android:translateX="0" android:translateY="0">
+        <path android:pathData="M21 17 Q24 15 28 17 Q29 19 25 21 Q22 20 21 17Z" android:fillColor="#744435" />
+    </group>
+    <group android:translateX="0" android:translateY="0">
+        <path android:pathData="M25 20 V22 Q23 25 20 22 M25 22 Q28 25 30 22" android:strokeColor="#744435" android:strokeWidth="1" android:strokeLineCap="round" android:strokeLineJoin="round" />
+    </group>
+</vector>

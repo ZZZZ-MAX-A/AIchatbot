@@ -55,7 +55,11 @@ def message_time_context(row, *, now: datetime | None = None) -> str:
     keys = row.keys()
     occurred = row["occurred_at"] if "occurred_at" in keys else None
     kind = row["time_kind"] if "time_kind" in keys else ""
-    label = {"platform_sent": "消息发送时间", "reply_sent": "回复首段发送确认时间"}.get(kind, "记录时间（非发送确认）")
+    label = {
+        "platform_sent": "消息发送时间",
+        "reply_sent": "回复首段发送确认时间",
+        "proactive_sent": "主动跟进发送确认时间",
+    }.get(kind, "记录时间（非发送确认）")
     value = occurred or (row["created_at"] if "created_at" in keys else None)
     return f"[{label}：{time_label(value, now=now)}]"
 

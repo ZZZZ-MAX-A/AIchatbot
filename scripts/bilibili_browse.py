@@ -48,7 +48,8 @@ def main(argv=None) -> int:
         with ExitStack() as stack:
             if model and args.subtitle_transport == "browser":
                 from src.bilibili_browser_browse import browser_browse_client
-                browser = stack.enter_context(browser_browse_client(None, binding))
+                options = {"audio_enabled": True} if getattr(config, "enable_bilibili_audio_recognition", False) else {}
+                browser = stack.enter_context(browser_browse_client(None, binding, **options))
                 account = browser.account_client
             else:
                 account = stack.enter_context(BilibiliClient(CredentialStore().load()))
@@ -60,7 +61,7 @@ def main(argv=None) -> int:
                 return int(report["status"] not in {"ok", "unavailable"} or report["diagnostics"]["write_failures"] > 0)
             print("正在读取两个候选来源和详情；报告保存在本机。", flush=True)
             if model:
-                print("随后进行角色初筛、字幕读取与有依据的总结（最多3次模型请求）；字幕线路=" + args.subtitle_transport, flush=True)
+                print("随后进行角色初筛、字幕/可用抽帧读取与有依据的总结（最多3次模型请求）；内容线路=" + args.subtitle_transport, flush=True)
             report = preview(browser, binding, model, per_source=args.per_source, max_selected=args.max_selected)
             if model:
                 try:

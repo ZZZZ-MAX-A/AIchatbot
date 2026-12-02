@@ -84,7 +84,12 @@ class ChatTimeRuntimeTests(unittest.IsolatedAsyncioTestCase):
             'build_chat_weather_context': AsyncMock(return_value=''), 'ask_llm': self.llm.ask_llm,
             'combine_ephemeral_chat_system_contexts': lambda *parts: '\n'.join(filter(None, parts)),
             'current_message_identity_context': lambda event: 'speaker identity',
+            'qq_bilibili_intent_tools': Mock(return_value=None),
+            '_chat_follow_ups': SimpleNamespace(is_active_chat=Mock(return_value=True)),
+            'FollowUpTools': self.llm.FollowUpTools,
+            'user_id': lambda event: event.user_id,
             'extract_sticker_intent': lambda reply: SimpleNamespace(visible_reply=reply, intent=None, status='none'),
+            'is_unusable_reply': self.llm.is_unusable_reply,
             'evaluate_chat_sticker_intent_shadow': AsyncMock(), 'log_ai_event_error': Mock(), 'log_background_error': Mock(),
             'record_encyclopedia_observation_safely': Mock(),
             'write_encyclopedia_turn_log_safely': Mock(),
@@ -144,6 +149,38 @@ class ChatTimeRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(messages[-1], {'role': 'user', 'content': text})
                 self.assertTrue(result.time_observation['chat_time_context_injected'])
         self.assertEqual(self.ns['build_local_time_snapshot'].call_count, 3)
+
+    async def test_ordinary_qq_reply_passes_trusted_browse_tools_to_current_model(self):
+        tools = SimpleNamespace(context='[待办工具背景]', schema={'type': 'function',
+            'function': {'name': 'manage_bilibili_browse_intent'}}, execute=Mock())
+        self.ns['qq_bilibili_intent_tools'].return_value = tools
+        self.ns['ask_llm'] = AsyncMock(return_value='下次留意一下。')
+        event = PrivateEvent(self.now, text='下次刷刷猫咪')
+        result = await self.generate(event)
+        self.assertEqual(result.reply, '下次留意一下。')
+        self.assertIs(self.ns['ask_llm'].call_args.kwargs['bilibili_intent_tools'], tools)
+        self.assertEqual(self.ns['qq_bilibili_intent_tools'].call_args.kwargs['owner_id'], 'owner')
+        tools.execute.assert_not_called()
+
+    async def test_active_owner_chat_keeps_prepared_body_out_of_current_reply(self):
+        event = PrivateEvent(self.now, text='我去跑测试了')
+        event.self_id, event.message_id = 10001, 10
+        body = '刚才那组测试跑得怎么样？'
+
+        async def draft_reply(*args, **kwargs):
+            tool = kwargs['follow_up_tools']
+            self.assertEqual(tool.execute({'delay_minutes': 20, 'message': body})['status'], 'prepared')
+            return '好，你先去跑。\n' + body
+
+        self.ns['ask_llm'] = AsyncMock(side_effect=draft_reply)
+        result = await self.ns['generate_chat_text_response'](
+            event, SimpleNamespace(finish=AsyncMock()), SimpleNamespace(history=[]),
+            SimpleNamespace(for_llm=event.text, vision_failed=False), role_card_key=event.persona,
+            allow_follow_up=True,
+        )
+        self.assertEqual(result.reply, '好，你先去跑。')
+        self.assertEqual(result.stored_assistant, result.reply)
+        self.assertEqual(result.follow_up.message, body)
 
     async def test_encyclopedia_observation_is_forwarded_and_recorded_once_by_persona(self):
         async def reply_with_evidence(*args, **kwargs):
@@ -305,6 +342,10 @@ class ChatTimeRuntimeTests(unittest.IsolatedAsyncioTestCase):
             'tts_route_for_event': lambda event: ('test-voice', 'normal'),
             'tts_trailing_noise_cleanup_for_event': lambda event: False,
             'request_tts': AsyncMock(return_value=SimpleNamespace(audio_path=Path('test.wav'))),
+            'reserve_tts_cooldown': lambda event: (True, None, None),
+            'release_tts_cooldown': lambda reservation: None,
+            'commit_tts_cooldown': lambda reservation: None,
+            'TtsSendError': RuntimeError,
             'MessageSegment': SimpleNamespace(record=lambda path: path),
         })
         event.user_id = '12345'

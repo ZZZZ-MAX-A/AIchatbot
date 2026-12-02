@@ -8,7 +8,7 @@ from typing import Iterator
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DATABASE_PATH = PROJECT_ROOT / "data" / "chatbot.db"
-SCHEMA_VERSION = "8"
+SCHEMA_VERSION = "9"
 _DATABASE_PATH_OVERRIDE: ContextVar[Path | None] = ContextVar(
     "ai_chat_database_path_override",
     default=None,
@@ -21,6 +21,16 @@ def utc_now() -> str:
 
 def current_database_path() -> Path:
     return _DATABASE_PATH_OVERRIDE.get() or DATABASE_PATH
+
+
+def archive_messages(connection, session_key: str, start_id: int = 1, end_id: int = 2**63 - 1) -> None:
+    connection.execute(
+        """INSERT INTO archived_messages
+           (id, session_key, message_type, user_id, group_id, role, content, created_at, occurred_at, time_kind)
+           SELECT id, session_key, message_type, user_id, group_id, role, content, created_at, occurred_at, time_kind
+           FROM messages WHERE session_key = ? AND id BETWEEN ? AND ?""",
+        (session_key, start_id, end_id),
+    )
 
 
 def current_persona_memory_id() -> str:
@@ -431,6 +441,29 @@ def ensure_database() -> None:
             """
         )
         _ensure_memory_time_schema(connection)
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS archived_messages (
+                id INTEGER PRIMARY KEY,
+                session_key TEXT NOT NULL,
+                message_type TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                group_id TEXT,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                occurred_at TEXT,
+                time_kind TEXT
+            )"""
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_archived_messages_session_id ON archived_messages (session_key, id)"
+        )
+        connection.execute(
+            """CREATE VIEW IF NOT EXISTS chat_history AS
+               SELECT id, session_key, message_type, role, content, created_at, occurred_at FROM messages
+               UNION ALL
+               SELECT id, session_key, message_type, role, content, created_at, occurred_at FROM archived_messages"""
+        )
         _ensure_reliability_event_schema(connection)
         connection.execute(
             """

@@ -257,7 +257,7 @@ class MemoryTests(unittest.TestCase):
         video = {"bvid": bvid, "title": "测试动物视频", "detail_status": "ok", "url": f"https://www.bilibili.com/video/{bvid}"}
         evidence = {"basis": "subtitles", "partial": False, "total_pages": 1,
                     "pages": [{"page": 1, "status": "available", "language": "zh", "automatic": False,
-                               "truncated": False, "last_caption_end": 10, "duration": 10}],
+                               "truncated": False, "last_caption_end": 10, "duration": 10, "identity_verified": True}],
                     "segments": [{"id": "S1", "page": 1, "start": 0, "end": 10, "text": "这是测试动物字幕"}]}
         browser = NS(discover=lambda binding, count: {"sources": {"home": {"status": "ok"}}, "candidates": [video]},
                      detail=lambda candidate: dict(candidate), evidence=lambda candidate: evidence,

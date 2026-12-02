@@ -746,6 +746,22 @@ class VoicePureUnitTests(unittest.TestCase):
         self.assertEqual(intent.type, self.voice.VoiceIntentType.SEMANTIC_REPLY)
         self.assertEqual(intent.semantic_goal, "说晚安")
 
+    def test_parse_voice_intent_ignores_voice_words_inside_roleplay_actions(self):
+        text = (
+            "（你吻了吻宵玲的额头，把手按了按腰）"
+            "毕竟就算是魔王也还只是个孩子。嗯晚安"
+            "（声音细微的几乎听不到）"
+            "（你盯了盯宵玲的睡脸然后也闭上了眼睛）"
+        )
+
+        self.assertIsNone(self.voice.parse_voice_intent(text))
+
+    def test_parse_voice_intent_keeps_imperative_voice_with_sound_word(self):
+        intent = self.voice.parse_voice_intent("用声音说晚安")
+
+        self.assertIsNotNone(intent)
+        self.assertEqual(intent.type, self.voice.VoiceIntentType.SEMANTIC_REPLY)
+
     def test_parse_voice_intent_keeps_explicit_direct_text(self):
         intent = self.voice.parse_voice_intent("用语音说：上面那句话")
 
@@ -769,7 +785,7 @@ class VoicePureUnitTests(unittest.TestCase):
 
         self.assertEqual(adapted.text, "hello\nworld")
         self.assertEqual(adapted.segments, ("hello", "world"))
-        self.assertEqual(adapted.pauses_ms, (550,))
+        self.assertEqual(adapted.pauses_ms, (0,))
 
     def test_set_last_tts_candidate_ignores_empty_speakable_text(self):
         empty = self.voice.set_last_tts_candidate("(aside) [stage] *smile*")
@@ -820,7 +836,7 @@ class VoicePureUnitTests(unittest.TestCase):
         segments, pauses = self.voice.split_speech_segments("first line\nsecond line")
 
         self.assertEqual(segments, ["first line", "second line"])
-        self.assertEqual(pauses, [550])
+        self.assertEqual(pauses, [0])
 
     def test_split_speech_segments_splits_long_punctuated_segments(self):
         text = "part;" * 30
@@ -829,7 +845,7 @@ class VoicePureUnitTests(unittest.TestCase):
 
         self.assertGreater(len(segments), 1)
         self.assertTrue(all(len(segment) <= 70 for segment in segments))
-        self.assertEqual(pauses, [550] * (len(segments) - 1))
+        self.assertEqual(pauses, [0] * (len(segments) - 1))
 
     def test_is_local_tts_service_only_allows_loopback_hosts(self):
         self.assertTrue(self.voice.is_local_tts_service("http://127.0.0.1:7861"))

@@ -1,7 +1,7 @@
 """Bounded, read-only video discovery and evidence-based local previews.
 
-This module never sends messages, plays videos or updates watch history. The
-account transport is shared with the connector; browsing is implemented here.
+This module never sends messages. Browser evidence may sample paused video frames;
+the API transport remains subtitle-only.
 """
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from .bilibili_connector import (
     BilibiliBinding, BilibiliClient, BilibiliConnectorError, _atomic_write,
     connector_home,
 )
-from .bilibili_diagnostics import DiagnosticLog, response_facts
+from .bilibili_diagnostics import DiagnosticLog, SUMMARY_FAILURE_CODES, SUMMARY_FIELDS, response_facts
 
 BV = re.compile(r"BV[0-9A-Za-z]{10}\Z")
 MAX_BYTES = 2 * 1024 * 1024
@@ -118,20 +118,23 @@ class BrowseClient:
         if self._owns_subtitles:
             self.subtitles.close()
 
-    def player(self, video: dict, page: dict) -> dict:
-        """Use the signed player endpoint only; never fall back to legacy v2."""
+    def signed_params(self, params: dict) -> dict:
+        """Use the current logged-in web account's WBI keys for read endpoints."""
         if self._wbi_keys is None:
             navigation = self.get("/x/web-interface/nav", {})
             if navigation.get("isLogin") is not True:
                 self.diagnostics.record("validation_failed", "nav", check="login_state", ok=False)
-                raise BilibiliConnectorError("字幕读取前登录态检查失败")
+                raise BilibiliConnectorError("签名读取前登录态检查失败")
             images = navigation.get("wbi_img") or {}
             keys = tuple(urlsplit(str(images.get(name, ""))).path.rsplit("/", 1)[-1].split(".")[0]
                          for name in ("img_url", "sub_url"))
             self._wbi_keys = keys
+        return sign_wbi(params, *self._wbi_keys, int(time.time()))
+
+    def player(self, video: dict, page: dict) -> dict:
+        """Use the signed player endpoint only; never fall back to legacy v2."""
         try:
-            params = sign_wbi({"aid": video["aid"], "bvid": video["bvid"], "cid": page["cid"]},
-                              *self._wbi_keys, int(time.time()))
+            params = self.signed_params({"aid": video["aid"], "bvid": video["bvid"], "cid": page["cid"]})
         except BilibiliConnectorError:
             self.diagnostics.record("validation_failed", "player", check="player_signing", error_kind="signing", ok=False)
             raise
@@ -150,6 +153,7 @@ class BrowseClient:
 
     def get(self, path: str, params: dict) -> dict:
         stage = {"/x/web-interface/nav": "nav", "/x/web-interface/view": "detail", "/x/player/wbi/v2": "player",
+                 "/x/web-interface/wbi/search/type": "search",
                  "/x/web-interface/wbi/index/top/feed/rcmd": "home", "/x/polymer/web-dynamic/v1/feed/all": "following"}.get(path, "other")
         payload = _bounded_json(self.account_client._client, self.account_client.API_BASE + path,
                                 params=params, headers=self.account_client.headers, diagnostics=self.diagnostics, stage=stage)
@@ -160,6 +164,10 @@ class BrowseClient:
         if not isinstance(payload.get("data"), dict):
             self.diagnostics.record("validation_failed", stage, check="response_structure", error_kind="structure")
             raise BilibiliConnectorError("B 站 data 格式异常")
+        if payload['data'].get('v_voucher'):
+            self.diagnostics.record('validation_failed', stage, check='verification_required',
+                                    blocked=True, outcome='source_error')
+            raise BilibiliConnectorError("B 站要求网页验证，本轮不重试搜索或处理验证凭据")
         return payload["data"]
 
     def verify_binding(self, binding: BilibiliBinding) -> None:
@@ -201,6 +209,29 @@ class BrowseClient:
                 sources[source] = {"status": "error", "error": "候选读取失败；请检查登录态、风控或接口格式"}
         return {"sources": sources, "candidates": list(candidates.values())}
 
+    def search_candidates(self, topic: str) -> list[dict]:
+        from .bilibili_intents import public_topic, SEARCH_LIMIT
+        topic = public_topic(topic)
+        data = self.get("/x/web-interface/wbi/search/type", self.signed_params({
+            "search_type": "video", "keyword": topic, "page": 1, "page_size": SEARCH_LIMIT, "order": "totalrank",
+        }))
+        rows = data.get("result")
+        if not isinstance(rows, list):
+            raise BilibiliConnectorError("定向搜索候选格式异常")
+        result, seen = [], set()
+        for row in rows:
+            if not isinstance(row, dict) or row.get("type") != "video" or row.get("is_ad"):
+                continue
+            bvid = row.get("bvid")
+            if not isinstance(bvid, str) or not BV.fullmatch(bvid) or bvid in seen:
+                continue
+            seen.add(bvid)
+            result.append({"bvid": bvid, "title": text(re.sub(r"<[^>]*>", "", str(row.get("title", "")))),
+                           "sources": ["intent_search"]})
+            if len(result) == SEARCH_LIMIT:
+                break
+        return result
+
     def detail(self, candidate: dict) -> dict:
         bvid = candidate["bvid"]
         data = self.get("/x/web-interface/view", {"bvid": bvid})
@@ -231,7 +262,7 @@ class BrowseClient:
         for page in video["pages"][:max_pages]:
             if remaining <= 0:
                 break
-            info = {"page": page["page"], "status": "unavailable", "language": "", "automatic": False,
+            info = {"page": page["page"], "cid": page["cid"], "status": "unavailable", "language": "", "automatic": False,
                     "truncated": False, "last_caption_end": 0.0, "duration": page["duration"],
                     "identity_verified": False, "endpoint": "/x/player/wbi/v2"}
             pages.append(info)
@@ -367,7 +398,7 @@ class JsonModel(Protocol):
     usage: list[dict]
     model: str
 
-    def ask(self, task: str, data: dict) -> dict: ...
+    def ask(self, task: str, data: dict, *, images: list | None = None) -> dict: ...
 
 
 def validate_selection(payload: dict, candidates: list[dict], maximum: int) -> list[dict]:
@@ -388,33 +419,150 @@ def validate_selection(payload: dict, candidates: list[dict], maximum: int) -> l
     return decisions
 
 
+def validate_content_evidence(evidence: dict, *, bvid: str | None = None,
+                              require_visual_review: bool = True) -> None:
+    """Shared gate for previews, actual sharing and today's independent journal."""
+    try:
+        basis, pages, segments = evidence["basis"], evidence["pages"], evidence["segments"]
+        frames = evidence.get("frames", [])
+        if (basis not in {"subtitles", "subtitles_and_frames", "frames", "speech", "speech_and_frames"} or not pages
+                or any(p["status"] == "error" for p in pages)
+                or any(p.get("identity_verified") is not True for p in pages if p["status"] == "available")):
+            raise ValueError()
+        by_page = {p["page"]: p for p in pages}
+        if len(by_page) != len(pages):
+            raise ValueError()
+        for segment in segments:
+            page = by_page[segment["page"]]
+            if page["status"] != "available" or page.get("identity_verified") is not True:
+                raise ValueError()
+        if basis == "subtitles" and (not segments or frames):
+            raise ValueError()
+        if basis == "frames" and (segments or not frames):
+            raise ValueError()
+        if basis == "subtitles_and_frames" and (not segments or not frames):
+            raise ValueError()
+        if basis == "speech" and (not segments or frames):
+            raise ValueError()
+        if basis == "speech_and_frames" and (not segments or not frames):
+            raise ValueError()
+        if basis in {"speech", "speech_and_frames"} or evidence.get("speech_transcribed"):
+            from .bilibili_audio import validate_speech_evidence
+            validate_speech_evidence(evidence, bvid=bvid)
+        if frames:
+            from .bilibili_visual import MAX_FRAME_BYTES, MAX_FRAMES, MAX_SIDE
+            identity = evidence["video_identity"]
+            if (len(frames) > MAX_FRAMES or len({f["id"] for f in frames}) != len(frames)
+                    or (require_visual_review and evidence.get("visuals_reviewed") is not True)
+                    or evidence.get("full_video_understanding") is not False or evidence.get("audio_reviewed") is not False):
+                raise ValueError()
+            for frame in frames:
+                page = by_page[frame["page"]]
+                if (frame.get("identity_verified") is not True or page.get("identity_verified") is not True
+                        or not isinstance(frame["id"], str) or not re.fullmatch(r"P[1-9][0-9]*F[1-3]", frame["id"])
+                        or not isinstance(frame["bvid"], str) or not BV.fullmatch(frame["bvid"])
+                        or (bvid is not None and frame["bvid"] != bvid)
+                        or frame["bvid"] != identity["bvid"] or frame["aid"] != identity["aid"]
+                        or type(frame["aid"]) is not int or frame["aid"] <= 0
+                        or frame["cid"] != page["cid"] or frame["duration"] != page["duration"]
+                        or type(frame["time"]) not in (int, float) or not math.isfinite(frame["time"])
+                        or not 0 <= frame["time"] < page["duration"]
+                        or not isinstance(frame["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", frame["sha256"])
+                        or not 16 <= frame["width"] <= MAX_SIDE or not 16 <= frame["height"] <= MAX_SIDE
+                        or not 0 < frame["bytes"] <= MAX_FRAME_BYTES):
+                    raise ValueError()
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+        raise BilibiliConnectorError("视频内容依据或画面身份校验失败") from None
+
+
+class SummaryValidationError(BilibiliConnectorError):
+    """Fixed reason codes; neither messages nor model strings enter diagnostics."""
+
+    def __init__(self, code: str, message: str, *, claim_index: int | None = None):
+        if code not in SUMMARY_FAILURE_CODES:
+            raise ValueError("Unknown summary failure code")
+        super().__init__(message)
+        self.code = code
+        self.claim_index = claim_index
+
+
+def summary_failure_facts(exc, step: str, payload, evidence: dict, usage: list) -> dict:
+    defaults = {"evidence_validation": "evidence_invalid", "model_request": "model_request_failed",
+                "draft_build": "draft_build_failed"}
+    code = exc.code if isinstance(exc, SummaryValidationError) else defaults.get(step, "summary_unclassified")
+    if step == "model_request" and usage and usage[-1].get("task") == "summarize":
+        recorded = usage[-1].get("failure_code")
+        if isinstance(recorded, str) and recorded in SUMMARY_FAILURE_CODES:
+            code = recorded
+    facts = {"failure_step": step, "failure_code": code,
+             "segments": len(evidence.get("segments", [])), "frames": len(evidence.get("frames", []))}
+    if isinstance(exc, SummaryValidationError) and exc.claim_index is not None:
+        facts["claim_index"] = exc.claim_index  # one-based for local inspection
+    if isinstance(payload, dict):
+        if isinstance(payload.get("content_alignment"), str) and payload["content_alignment"] in {"consistent", "uncertain", "mismatch"}:
+            facts["content_alignment"] = payload["content_alignment"]
+        facts["summary_fields"] = [k for k in SUMMARY_FIELDS if k in payload]
+        for key, output in (("why_share", "share_characters"), ("viewing_impression", "impression_characters")):
+            if isinstance(payload.get(key), str):
+                facts[output] = len(payload[key].strip())
+        if isinstance(payload.get("claims"), list):
+            facts["claim_count"] = len(payload["claims"])
+            index = facts.get("claim_index", 0) - 1
+            if 0 <= index < len(payload["claims"]):
+                claim = payload["claims"][index]
+                if isinstance(claim, dict) and isinstance(claim.get("quote"), str):
+                    facts["quote_characters"] = len(claim["quote"].strip())
+    return facts
+
+
 def validate_summary(payload: dict, evidence: dict) -> dict:
+    if not isinstance(payload, dict):
+        raise SummaryValidationError("summary_payload_invalid", "总结必须为 JSON 对象")
     alignment = payload.get("content_alignment")
     reason = payload.get("alignment_reason")
-    if (not isinstance(alignment, str) or alignment not in {"consistent", "uncertain", "mismatch"} or not isinstance(reason, str) or
-            not 1 <= len(reason.strip()) <= 240):
-        raise BilibiliConnectorError("总结缺少视频与字幕内容一致性判断")
+    if not isinstance(alignment, str) or alignment not in {"consistent", "uncertain", "mismatch"}:
+        raise SummaryValidationError("alignment_invalid", "总结缺少视频与内容依据一致性判断")
+    if not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 240:
+        raise SummaryValidationError("alignment_reason_invalid", "总结缺少视频与内容依据一致性判断")
     if alignment != "consistent":
         if payload.get("worth_sharing") is not False or payload.get("claims") != []:
-            raise BilibiliConnectorError("来源不一致或不确定时不得输出内容总结")
-        return {"worth_sharing": False, "why_share": "字幕与视频内容无法确认一致，不生成分享。",
+            raise SummaryValidationError("unsafe_alignment_output", "来源不一致或不确定时不得输出内容总结")
+        return {"worth_sharing": False, "why_share": "内容依据与视频无法确认一致，不生成分享。",
                 "claims": [], "content_alignment": alignment, "alignment_reason": reason}
     claims = payload.get("claims")
     impression = payload.get("viewing_impression", "")
     if not isinstance(impression, str) or len(impression.strip()) > 100:
-        raise BilibiliConnectorError("观影感想格式无效")
-    if (type(payload.get("worth_sharing")) is not bool or not isinstance(payload.get("why_share"), str) or
-        not 1 <= len(payload["why_share"].strip()) <= 100 or not isinstance(claims, list) or not 1 <= len(claims) <= 3):
-        raise BilibiliConnectorError("总结格式无效")
+        raise SummaryValidationError("impression_invalid", "观影感想格式无效")
+    if type(payload.get("worth_sharing")) is not bool:
+        raise SummaryValidationError("worth_sharing_invalid", "总结格式无效")
+    if not isinstance(payload.get("why_share"), str) or not 1 <= len(payload["why_share"].strip()) <= 100:
+        raise SummaryValidationError("share_text_invalid", "总结格式无效")
+    if not isinstance(claims, list) or not 1 <= len(claims) <= 3:
+        raise SummaryValidationError("claims_count_invalid", "总结格式无效")
     lookup = {s["id"]: s for s in evidence["segments"]}
-    for claim in claims:
+    frames = {f["id"]: f for f in evidence.get("frames", [])}
+    for index, claim in enumerate(claims, 1):
         if not isinstance(claim, dict):
-            raise BilibiliConnectorError("总结论据格式无效")
+            raise SummaryValidationError("claim_object_invalid", "总结论据格式无效", claim_index=index)
         statement, quote, source = claim.get("text"), claim.get("quote"), claim.get("segment_id")
-        if (not isinstance(statement, str) or not 1 <= len(statement.strip()) <= 160 or
-            not isinstance(quote, str) or not 4 <= len(quote.strip()) <= 200 or
-            not isinstance(source, str) or source not in lookup or quote not in lookup[source]["text"]):
-            raise BilibiliConnectorError("总结缺少可核对的字幕引用")
+        if not isinstance(statement, str) or not 1 <= len(statement.strip()) <= 160:
+            raise SummaryValidationError("claim_text_invalid", "总结论据格式无效", claim_index=index)
+        if "frame_ids" in claim:
+            refs = claim["frame_ids"]
+            code = ("frame_evidence_missing" if not frames else
+                    "frame_review_missing" if evidence.get("visuals_reviewed") is not True else
+                    "frame_refs_invalid" if not isinstance(refs, list) or not 1 <= len(refs) <= 3 else
+                    "frame_ref_unknown" if any(not isinstance(ref, str) or ref not in frames for ref in refs) else
+                    "frame_refs_duplicate" if len(set(refs)) != len(refs) else
+                    "claim_refs_mixed" if "segment_id" in claim or "quote" in claim else None)
+            if code:
+                raise SummaryValidationError(code, "画面总结缺少有效抽帧引用", claim_index=index)
+        else:
+            code = ("subtitle_quote_invalid" if not isinstance(quote, str) or not 4 <= len(quote.strip()) <= 200 else
+                    "subtitle_segment_unknown" if not isinstance(source, str) or source not in lookup else
+                    "subtitle_quote_mismatch" if quote not in lookup[source]["text"] else None)
+            if code:
+                raise SummaryValidationError(code, "总结缺少可核对的字幕引用", claim_index=index)
     return {"worth_sharing": payload["worth_sharing"], "why_share": payload["why_share"], "claims": claims,
             "content_alignment": alignment, "alignment_reason": reason, "viewing_impression": impression.strip()}
 
@@ -424,13 +572,105 @@ def share_draft(video: dict, summary: dict, evidence: dict) -> str:
     return f"{summary['why_share'].strip()}\n{video['url']}"
 
 
+def summarize_video(client, model, candidate: dict, evidence: dict, *, intent_data=None) -> dict:
+    """One grounded understanding pass, shared by browsing and owner-requested videos."""
+    result = {"bvid": candidate["bvid"], "title": candidate["title"], "url": candidate["url"],
+              "selection_reason": candidate.get("decision", {}).get("reason", "主人主动分享"), "evidence": evidence,
+              "status": "metadata_only", "draft": "", "eligible_to_share": False}
+    raw_summary = None
+    failure_step = "evidence_validation"
+    try:
+        if evidence["basis"] == "metadata_only":
+            result["note"] = "只有标题/简介依据；无可用字幕，尚未生成内容总结。"
+            if any(p["status"] == "error" for p in evidence["pages"]):
+                result.update(status="source_error", note="字幕来源或读取异常，停止总结和分享")
+            return result
+        if any(p["status"] == "error" for p in evidence["pages"]):
+            result.update(status="source_error", note="部分分 P 字幕来源异常，停止本视频总结和分享")
+            return result
+        validate_content_evidence(evidence, bvid=candidate["bvid"], require_visual_review=False)
+        result["source_status"] = "available"
+        compact = {k: v for k, v in evidence.items() if k != "segments"}
+        compact["segment_columns"] = ["id", "page", "start", "end", "text"]
+        if evidence.get("speech_transcribed"):
+            compact["segment_columns"].append("source")
+            # Existing subtitle segments retain their original provenance.
+            for segment in evidence["segments"]:
+                segment.setdefault("source", "subtitles")
+        compact["segments"] = [[s[k] for k in compact["segment_columns"]] for s in evidence["segments"]]
+        identity = evidence.get("video_identity", {})
+        source_verified = (identity.get("bvid") == candidate["bvid"]
+                           and identity.get("aid") == candidate.get("aid")
+                           and bool(evidence.get("pages"))
+                           and all(p.get("identity_verified") is True for p in evidence["pages"]))
+        data = {"video": candidate, "evidence": compact,
+                "source_verification": {"video_and_pages_verified": source_verified,
+                    "basis": "program_identity_checks" if source_verified else "validated_evidence",
+                    "semantic_agreement_required": False}}
+        if intent_data:
+            data["browse_intent"] = intent_data
+        failure_step = "model_request"
+        if evidence.get("frames"):
+            raw_summary = model.ask("summarize", data, images=getattr(client, "visual_images", []))
+            evidence["visuals_reviewed"] = True
+        else:
+            raw_summary = model.ask("summarize", data)
+        failure_step = "summary_validation"
+        summary = validate_summary(raw_summary, evidence)
+        failure_step = "intent_validation"
+        if intent_data and type(raw_summary.get("intent_match")) is not bool:
+            code = "intent_match_missing" if "intent_match" not in raw_summary else "intent_match_invalid"
+            raise SummaryValidationError(code, "缺少基于内容的浏览意向匹配判断")
+        client.diagnostics.record("check", "summary", check="content_alignment",
+                                  ok=summary["content_alignment"] == "consistent",
+                                  content_alignment=summary["content_alignment"], worth_sharing=summary["worth_sharing"])
+        result.update(summary=summary, status="summarized", eligible_to_share=summary["worth_sharing"],
+                      reviewed_at=datetime.now(timezone.utc).isoformat())
+        if summary["content_alignment"] != "consistent":
+            result.update(status="source_" + summary["content_alignment"], note=summary["alignment_reason"])
+            return result
+        if intent_data:
+            result["intent_match"] = raw_summary["intent_match"]
+        if not summary["worth_sharing"]:
+            result.update(status="not_recommended", note="模型已否决分享，保留判断供排查，不生成分享草稿")
+            return result
+        failure_step = "draft_build"
+        result["draft"] = share_draft(candidate, summary, evidence)
+    except BilibiliConnectorError as exc:
+        facts = summary_failure_facts(exc, failure_step, raw_summary, evidence, model.usage)
+        client.diagnostics.record("validation_failed", "summary", check="summary_structure", ok=False, **facts)
+        result.update(status="summary_error", note="模型总结或引用校验失败，未生成分享草稿",
+                      summary_diagnostic=facts, eligible_to_share=False, draft="")
+    finally:
+        if hasattr(client, "visual_images"):
+            client.visual_images.clear()
+    return result
+
+
 def preview(client: BrowseClient, binding: BilibiliBinding, model: JsonModel | None = None,
             *, per_source: int = 6, max_selected: int = 2, refresh_index: int = 1,
-            seen_bvids: set[str] | None = None) -> dict:
+            seen_bvids: set[str] | None = None, browse_intent: dict | None = None) -> dict:
     if not 1 <= max_selected <= 2:
         raise BilibiliConnectorError("单次精选数量须为 1–2")
     report = (client.discover(binding, per_source) if refresh_index == 1
               else client.discover(binding, per_source, refresh_index=refresh_index))
+    intent_data = None
+    if browse_intent:
+        from .bilibili_intents import model_intent
+        intent_data = model_intent(browse_intent)
+        report["browse_intent"] = {"id": browse_intent['id'], "version": browse_intent['version'], "status": "pending"}
+        try:
+            extra = client.search_candidates(intent_data['topic'])
+            report['sources']['intent_search'] = {"status": "ok" if extra else "empty", "accepted": len(extra)}
+            by_bvid = {c['bvid']: c for c in report['candidates']}
+            for candidate in extra:
+                if candidate['bvid'] in by_bvid:
+                    by_bvid[candidate['bvid']]['sources'].append('intent_search')
+                else:
+                    by_bvid[candidate['bvid']] = candidate
+            report['candidates'] = list(by_bvid.values())
+        except (BilibiliConnectorError, ValueError, TypeError, AttributeError):
+            report['sources']['intent_search'] = {"status": "error", "error": "定向搜索不可用，本轮不重试"}
     report["skipped_seen"] = sum(c["bvid"] in (seen_bvids or set()) for c in report["candidates"])
     report["candidates"] = [c for c in report["candidates"] if c["bvid"] not in (seen_bvids or set())]
     report["refresh_index"] = refresh_index
@@ -449,7 +689,10 @@ def preview(client: BrowseClient, binding: BilibiliBinding, model: JsonModel | N
     available = [c for c in candidates if c["detail_status"] == "ok"]
     if model and available:
         try:
-            raw = model.ask("select", {"max_selected": max_selected, "candidates": available})
+            selection_data = {"max_selected": max_selected, "candidates": available}
+            if intent_data:
+                selection_data['browse_intent'] = intent_data
+            raw = model.ask("select", selection_data)
             decisions = validate_selection(raw, available, max_selected)
             by_id = {d["bvid"]: d for d in decisions}
             for candidate in available:
@@ -458,41 +701,7 @@ def preview(client: BrowseClient, binding: BilibiliBinding, model: JsonModel | N
                 if not candidate["decision"]["select"]:
                     continue
                 evidence = client.evidence(candidate)
-                result = {"bvid": candidate["bvid"], "title": candidate["title"], "url": candidate["url"],
-                          "selection_reason": candidate["decision"]["reason"], "evidence": evidence,
-                          "status": "metadata_only", "draft": "", "eligible_to_share": False}
-                report["results"].append(result)
-                if evidence["basis"] == "metadata_only":
-                    result["note"] = "只有标题/简介依据；无可用字幕，尚未生成内容总结。"
-                    if any(p["status"] == "error" for p in evidence["pages"]):
-                        result.update(status="source_error", note="字幕来源或读取异常，停止总结和分享")
-                    continue
-                if any(p["status"] == "error" for p in evidence["pages"]):
-                    result.update(status="source_error", note="部分分 P 字幕来源异常，停止本视频总结和分享")
-                    continue
-                try:
-                    # Compact tuples keep timestamped evidence but avoid repeating
-                    # object keys for hundreds of subtitle lines in model input.
-                    compact = {k: v for k, v in evidence.items() if k != "segments"}
-                    compact["segment_columns"] = ["id", "page", "start", "end", "text"]
-                    compact["segments"] = [[s[k] for k in compact["segment_columns"]] for s in evidence["segments"]]
-                    summary = validate_summary(model.ask("summarize", {"video": candidate, "evidence": compact}), evidence)
-                    client.diagnostics.record("check", "summary", check="content_alignment",
-                                              ok=summary["content_alignment"] == "consistent",
-                                              content_alignment=summary["content_alignment"], worth_sharing=summary["worth_sharing"])
-                    result.update(summary=summary, status="summarized", eligible_to_share=summary["worth_sharing"],
-                                  reviewed_at=datetime.now(timezone.utc).isoformat())
-                    if summary["content_alignment"] != "consistent":
-                        result.update(status="source_" + summary["content_alignment"],
-                                      note=summary["alignment_reason"])
-                        continue
-                    if not summary["worth_sharing"]:
-                        result.update(status="not_recommended", note="模型已否决分享，保留判断供排查，不生成分享草稿")
-                        continue
-                    result["draft"] = share_draft(candidate, summary, evidence)
-                except BilibiliConnectorError:
-                    client.diagnostics.record("validation_failed", "summary", check="summary_structure", ok=False)
-                    result.update(status="summary_error", note="模型总结或引用校验失败，未生成分享草稿")
+                report["results"].append(summarize_video(client, model, candidate, evidence, intent_data=intent_data))
         except BilibiliConnectorError:
             client.diagnostics.record("validation_failed", "selection", check="selection_structure", ok=False)
             report["errors"].append("模型筛选或结构校验失败，未生成精选")
@@ -515,7 +724,7 @@ def save_report(report: dict, directory: Path | None = None) -> tuple[Path, Path
     json_path, md_path = directory / (stem + ".json"), directory / (stem + ".md")
     lines = ["# 爱可 B 站浏览预览", "", f"时间：{report['created_at']}",
              f"状态：{report['status']}；模式：{report['mode']}；平台报告发送成功：{report.get('messages_sent', 0)}", "",
-             "本轮只读取推荐、详情与字幕，未播放画面。", "",
+             "依据实际字幕、可用抽帧及已标记的本地语音转写理解；抽帧和转写不等于完整观看或原始声音理解。", "",
              "QQ 记忆状态：" + json.dumps(report.get("qq_memory", {"enabled": False, "status": "disabled"}), ensure_ascii=False),
              "记忆正文只用于本轮模型上下文，不另存到报告。用量中的 QQ 记忆 token 为本地粗估，供应商输入 token 才是实际整包用量。", "", "## 来源", ""]
     if report.get("withdrawal_reason"):
@@ -531,8 +740,11 @@ def save_report(report: dict, directory: Path | None = None) -> tuple[Path, Path
     for result in report["results"]:
         ev = result["evidence"]
         lines += ["", f"## {markdown_text(text(result['title']))}", "", result["url"], "",
-                  f"状态：{result['status']}；值得分享：{result['eligible_to_share']}；依据：{ev['basis']}；字幕读取范围不完整：{ev['partial']}", "",
+                  f"状态：{result['status']}；值得分享：{result['eligible_to_share']}；依据：{ev['basis']}；字幕读取范围不完整：{ev['partial']}；送入模型的抽帧数：{len(ev.get('frames', [])) if ev.get('visuals_reviewed') else 0}", "",
                   result.get("note", ""), "", "分享正文（提交情况见私信状态）：", "", markdown_text(result["draft"]), "", "字幕覆盖与引用：", ""]
+        if result.get("summary_diagnostic"):
+            lines += ["总结失败诊断（仅固定代号与计数，无模型原文）：",
+                      markdown_text(json.dumps(result["summary_diagnostic"], ensure_ascii=False)), ""]
         for page in ev["pages"]:
             lines.append(f"- P{page['page']}: {page['status']}，{page['language']}，自动字幕={page['automatic']}，截断={page['truncated']}，末条结束={page['last_caption_end']}s / 分P时长={page['duration']}s")
             if page.get("error"):
@@ -541,16 +753,28 @@ def save_report(report: dict, directory: Path | None = None) -> tuple[Path, Path
         if summary.get("content_alignment"):
             lines.append("- 视频/字幕主题一致性：" + summary["content_alignment"] + "；" + markdown_text(summary["alignment_reason"]))
         segments = {s["id"]: s for s in ev["segments"]}
+        frames = {f["id"]: f for f in ev.get("frames", [])}
+        for visual in ev.get("visual_capture", []):
+            lines.append(f"- P{visual['page']} 抽帧状态：{visual['status']}，获得 {visual['frames']} 帧")
+        for frame in frames.values():
+            lines.append(f"- {frame['id']}: P{frame['page']} {frame['time']:.2f}s，{frame['width']}×{frame['height']}，SHA256={frame['sha256']}")
         for claim in result.get("summary", {}).get("claims", []):
-            s = segments[claim["segment_id"]]
-            lines.append(f"- {markdown_text(text(claim['text']))} [P{s['page']} {s['start']}–{s['end']}s {s['id']}] 引用：{markdown_text(text(claim['quote']))}")
+            if "frame_ids" in claim:
+                refs = ", ".join(f"{key} P{frames[key]['page']} {frames[key]['time']:.2f}s" for key in claim["frame_ids"])
+                lines.append(f"- {markdown_text(text(claim['text']))} [抽帧引用：{refs}]")
+            else:
+                s = segments[claim["segment_id"]]
+                lines.append(f"- {markdown_text(text(claim['text']))} [P{s['page']} {s['start']}–{s['end']}s {s['id']}] 引用：{markdown_text(text(claim['quote']))}")
     if report.get("delivery"):
         lines += ["", "## 私信提交状态", "", json.dumps(report["delivery"], ensure_ascii=False),
                   "主人已确认实际收到。" if report["delivery"].get("owner_received_confirmed") is True
                   else "平台报告成功不代表主人已确认实际收到。"]
     if "daily_note" in report:
         lines += ["", "## 今日观影小记状态", "", json.dumps(report["daily_note"], ensure_ascii=False),
-                  "小记独立留在本机，只记录有依据的字幕阅读内容，不表示实际发送私信。"]
+                  "小记独立留在本机，记录有依据的内容与感想，标明抽帧范围，不表示实际发送私信。"]
+    if 'browse_intent' in report:
+        lines += ['', '## QQ 浏览意向处理', '', json.dumps(report['browse_intent'], ensure_ascii=False),
+                  '待办完成只代表实际理解了相关内容，不代表已分享；搜索或元数据不算观看。']
     lines += ["", "## 模型用量", "", json.dumps(report["usage"], ensure_ascii=False), "", *report["errors"], ""]
     _atomic_write(json_path, json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     _atomic_write(md_path, "\n".join(lines))

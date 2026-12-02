@@ -26,9 +26,18 @@ class ChatCompletionRoute:
     keep_alive_seconds: int = 0
 
     @property
+    def configuration_prefix(self) -> str:
+        return {
+            "legacy": "AIKE",
+            "persona": "PERSONA",
+            "summary": "SUMMARY",
+            "xiaoling_dad": "XIAOLING_DAD",
+        }[self.source]
+
+    @property
     def configuration_errors(self) -> tuple[str, ...]:
         """Return configuration names only, never credentials or their values."""
-        prefix = {"legacy": "AIKE", "persona": "PERSONA", "summary": "SUMMARY"}[self.source]
+        prefix = self.configuration_prefix
         errors = []
         if self.provider not in {"openai", "ollama"}:
             errors.append(f"{prefix}_LLM_PROVIDER")
@@ -40,6 +49,8 @@ class ChatCompletionRoute:
             errors.append(f"{prefix}_LLM_MODEL")
         if self.timeout_seconds <= 0:
             errors.append(f"{prefix}_LLM_TIMEOUT_SECONDS")
+        if self.source == "xiaoling_dad" and self.max_tokens <= 0:
+            errors.append(f"{prefix}_LLM_MAX_TOKENS")
         if self.provider == "ollama":
             if self.num_ctx <= 0:
                 errors.append(f"{prefix}_LLM_NUM_CTX")
@@ -85,6 +96,17 @@ def resolve_chat_completion_route(
     )
     normalized_role_card_key = role_card_key.strip()
     legacy_card = getattr(getattr(config, "persona_routing", None), "legacy_role_card_key", "")
+    if completion_route == "auto" and normalized_role_card_key == "xiaoling":
+        route = ChatCompletionRoute(
+            api_key=getattr(config, "xiaoling_dad_llm_api_key", ""),
+            base_url=getattr(config, "xiaoling_dad_llm_base_url", ""),
+            model=getattr(config, "xiaoling_dad_llm_model", ""),
+            timeout_seconds=getattr(config, "xiaoling_dad_llm_timeout_seconds", 60),
+            source="xiaoling_dad",
+            max_tokens=getattr(config, "xiaoling_dad_llm_max_tokens", 4096),
+        )
+        route.require_configured()
+        return route
     if not (
         completion_route == "auto"
         and getattr(config, "enable_persona_llm_routing", False)

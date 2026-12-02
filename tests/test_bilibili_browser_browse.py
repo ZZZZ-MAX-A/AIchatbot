@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
-from src.bilibili_browser import PersistentBrowser, profile_lock
+from src.bilibili_browser import BrowserCommandError, PersistentBrowser, profile_lock
 from src.bilibili_browser_browse import BrowserBrowseClient, browser_browse_client
 from src.bilibili_connector import BilibiliBinding, BilibiliConnectorError
 from src.bilibili_diagnostics import DiagnosticLog
@@ -34,7 +34,7 @@ class BrowserBrowseTests(unittest.TestCase):
         with patch("src.bilibili_browser_browse.capture_player", return_value=self.captured) as capture:
             result = self.client.player(VIDEO, VIDEO["pages"][0])
         self.assertEqual(result["cid"], 345)
-        capture.assert_called_once_with(self.browser, BV, 1, self.log)
+        capture.assert_called_once_with(self.browser, BV, 1, self.log, with_frames=True)
         self.account._client.get.assert_not_called()
         self.assertEqual(self.client.subtitle_transport, "persistent_browser_native")
 
@@ -43,6 +43,25 @@ class BrowserBrowseTests(unittest.TestCase):
              self.assertRaises(BilibiliConnectorError):
             self.client.player(VIDEO, VIDEO["pages"][0])
         self.account._client.get.assert_not_called()
+
+    def test_native_capture_failure_records_fixed_reason_and_counts(self):
+        captured = {"reason": "player_not_observed", "page_http_status": 200,
+                    "native_player_requests": 0, "blocked_requests": 4, "private": "private-source"}
+        with patch("src.bilibili_browser_browse.capture_player", return_value=captured), \
+             self.assertRaises(BilibiliConnectorError):
+            self.client.player(VIDEO, VIDEO["pages"][0])
+        row = self.log.events[-1]
+        self.assertEqual((row["capture_reason"], row["native_player_requests"], row["blocked_requests"]),
+                         ("player_not_observed", 0, 4))
+        self.assertNotIn("private-source", json.dumps(self.log.events))
+
+    def test_native_control_failure_records_command_without_protocol_text(self):
+        with patch("src.bilibili_browser_browse.capture_player", side_effect=BrowserCommandError("Network.getResponseBody", "rejected", -32000)), \
+             self.assertRaises(BilibiliConnectorError):
+            self.client.player(VIDEO, VIDEO["pages"][0])
+        row = self.log.events[-1]
+        self.assertEqual((row["cdp_method"], row["cdp_failure"], row["cdp_code"]),
+                         ("Network.getResponseBody", "rejected", -32000))
 
     def test_both_web_metadata_and_native_player_must_match_candidate(self):
         cases = [

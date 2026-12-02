@@ -1,4 +1,4 @@
-"""Owner-only browser inbox, durable receive cursor and conservative reply delivery."""
+"""Owner-only direct API inbox, durable cursor and conservative reply delivery."""
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -16,9 +16,9 @@ import time
 import uuid
 
 from .bilibili_autobrowse import AutoBrowseStore, BEIJING
-from .bilibili_browser import PersistentBrowser, BrowserControllerBusy, profile_lock
-from .bilibili_browser_browse import browser_browse_client
+from .bilibili_browser import BrowserControllerBusy, profile_lock
 from .bilibili_browser_transport import INBOX_PATH
+from .bilibili_inbox_transport import direct_inbox_client, InboxApiBlocked
 from .bilibili_connector import BindingStore, BilibiliConnectorError, _atomic_write
 
 
@@ -73,8 +73,11 @@ class InboxStore(AutoBrowseStore):
                     scope TEXT NOT NULL,id TEXT NOT NULL,status TEXT NOT NULL,created REAL NOT NULL,
                     draft TEXT NOT NULL DEFAULT '',request_id TEXT NOT NULL DEFAULT '',confirmed_at TEXT NOT NULL DEFAULT '',
                     archived INTEGER NOT NULL DEFAULT 0,usage TEXT NOT NULL DEFAULT '[]',
-                    confirmation_kind TEXT NOT NULL DEFAULT 'send_confirmed',PRIMARY KEY(scope,id));
+                    confirmation_kind TEXT NOT NULL DEFAULT 'send_confirmed',media_status TEXT NOT NULL DEFAULT '{}',PRIMARY KEY(scope,id));
             """)
+            columns = {r[1] for r in connection.execute("PRAGMA table_info(inbox_batches)")}
+            if "media_status" not in columns:
+                connection.execute("ALTER TABLE inbox_batches ADD COLUMN media_status TEXT NOT NULL DEFAULT '{}'")
         else:
             connection = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=3)
         connection.row_factory = sqlite3.Row
@@ -117,6 +120,28 @@ class InboxStore(AutoBrowseStore):
                             (self.scope,)).fetchone()
         return tuple(row) if row[0] is not None else None
 
+    def upgrade_pending_media(self, messages):
+        """Repair only unbatched old placeholders from re-read original platform messages."""
+        changed = 0
+        with self.connect(write=True) as c, c:
+            c.execute("BEGIN IMMEDIATE")
+            for message in messages:
+                if message.get("role") != "user" or not any(k in message for k in ("image", "videos", "emotes")):
+                    continue
+                row = c.execute("SELECT payload FROM inbox_messages WHERE scope=? AND seq=? AND message_id=? AND batch_id IS NULL",
+                                (self.scope, message["seq"], message["message_id"])).fetchone()
+                if row is None:
+                    continue
+                old = json.loads(row[0])
+                if any(old.get(k) != message.get(k) for k in ("seq", "message_id", "role", "sent_at", "type", "unavailable")):
+                    raise ValueError("Pending media identity changed")
+                if any(k in old for k in ("image", "videos", "emotes")):
+                    continue
+                c.execute("UPDATE inbox_messages SET payload=? WHERE scope=? AND seq=? AND batch_id IS NULL",
+                          (json.dumps(message, ensure_ascii=False, separators=(",", ":")), self.scope, message["seq"]))
+                changed += 1
+        return changed
+
     def create_batch(self, now: float, policy: InboxPolicy):
         with self.connect(write=True) as c, c:
             c.execute("BEGIN IMMEDIATE")
@@ -147,7 +172,7 @@ class InboxStore(AutoBrowseStore):
         return {**dict(row), "messages": messages}
 
     def finish(self, key, status, **fields):
-        if set(fields) - {"draft", "request_id", "confirmed_at", "archived", "usage", "confirmation_kind"}:
+        if set(fields) - {"draft", "request_id", "confirmed_at", "archived", "usage", "confirmation_kind", "media_status"}:
             raise ValueError("Invalid inbox batch patch")
         values = {"status": status, **fields}
         with self.connect(write=True) as c, c:
@@ -215,8 +240,13 @@ def normalize_message(raw: dict, binding) -> dict:
         body = "[消息已撤回或当前不可用，不能回应其内容]"
     elif kind != 1:
         body = "[主人发来非文字消息，当前尚未解析此消息的内容]"
+    media = {}
+    if status == 0 and kind != 5:
+        from .bilibili_inbox_media import normalize_media
+        media = normalize_media(kind, content)
+        body = media.pop("media_text", body)
     return {"seq": seq, "message_id": message_id, "role": "user" if sender == binding.owner_mid else "assistant",
-            "text": body.strip(), "sent_at": stamp, "type": kind, "unavailable": status != 0 or kind == 5}
+            "text": body.strip(), "sent_at": stamp, "type": kind, "unavailable": status != 0 or kind == 5, **media}
 
 
 def fetch_messages(client, binding, *, cursor=None, should_stop=lambda: False, max_pages=20):
@@ -269,10 +299,13 @@ class InboxBlocked(BilibiliConnectorError):
 
 @contextmanager
 def inbox_browser(binding, home):
-    manager = PersistentBrowser(binding, home=home)
-    manager.open(wait_for_controller=True)
-    with browser_browse_client(None, binding, manager=manager, short_locks=True) as browser:
-        yield browser
+    # Keep this adapter's shape for the receive/delivery pipeline; no browser tabs are used.
+    from types import SimpleNamespace
+    try:
+        with direct_inbox_client(binding, home) as account:
+            yield SimpleNamespace(account_client=account)
+    except InboxApiBlocked:
+        raise InboxBlocked() from None
 
 
 def poll_inbox(store, binding, *, should_stop=lambda: False):
@@ -364,13 +397,18 @@ def generate_reply(store, binding, config, key, *, should_stop=lambda: False):
     from .bilibili_history_bridge import BilibiliHistoryWriter
     from .bilibili_memory import load_owner_memory
     from .bilibili_persona import PersonaModel, persona_settings
+    from .bilibili_inbox_media import (
+        load_owner_images, read_owner_video, video_failure_explanation, reply_with_video_failures,
+    )
+    from .bilibili_emotes import native_catalogue, reply_choices
     if BindingStore(store.home / "binding.json").load() != binding:
         raise BilibiliConnectorError("私信绑定发生变化")
     batch = store.batch(key)
     writer = BilibiliHistoryWriter(binding, config, home=store.home)
     for message in batch["messages"]:
         writer.record_owner_message(sender_mid=binding.owner_mid, message_id=message["message_id"],
-            text=message["text"], sent_at=message["sent_at"], round_key="inbox:" + key)
+            text=message["text"], sent_at=message["sent_at"], round_key="inbox:" + key,
+            bvid=next((r["bvid"] for r in message.get("videos", []) if "bvid" in r), ""))
     if all(m["unavailable"] for m in batch["messages"]):
         store.finish(key, "ignored")
         return "ignored"
@@ -384,11 +422,46 @@ def generate_reply(store, binding, config, key, *, should_stop=lambda: False):
     background = [{"role": m.role, "text": m.content[:1500], "sent_at": m.occurred_at}
                   for m in recent if m.message_key not in current_ids][-12:]
     model = PersonaModel(*persona_settings(binding, config=config), memory=load_owner_memory(binding, config))
+    images = []
     try:
         text = "\n".join(m["text"] for m in batch["messages"])
+        catalogue, emote_status = native_catalogue(binding, store.home)
+        available_emotes = reply_choices(catalogue, text)
+        refs = []
+        for message in batch["messages"]:
+            if message["unavailable"]:
+                continue
+            for ref in message.get("videos", []):
+                if ref not in refs:
+                    refs.append(ref)
+        current = [{k: m[k] for k in ("text", "sent_at", "type", "unavailable")} for m in batch["messages"]]
+
+        video_inputs, verified_videos = [], []
+        for ref in refs[:1]:
+            try:
+                reviewed = read_owner_video(binding, store.home, model, ref, scope=writer.scope, should_stop=should_stop)
+            except Exception:
+                reviewed = {"status": "unavailable", "failure_code": "owner_video_unclassified"}
+            if reviewed["status"] in {"summarized", "not_recommended"}:
+                verified_videos.append(reviewed)
+            video_inputs.append({k: reviewed[k] for k in ("status", "failure_code", "trace_id", "source_status", "understanding_status") if k in reviewed})
+        video_inputs.extend({"status": "deferred"} for _ in refs[1:])
+        for video_input in video_inputs:
+            explanation = video_failure_explanation(video_input)
+            if explanation:
+                video_input["failure_explanation"] = explanation
+        images, image_evidence, image_inputs = load_owner_images(
+            batch["messages"], binding=binding, home=store.home, should_stop=should_stop)
+        media_status = {"videos": video_inputs, "images": image_inputs, "attached_images": len(images),
+                        "verified_videos": len(verified_videos), "native_emotes": emote_status}
+        store.finish(key, "generating", media_status=json.dumps(media_status, ensure_ascii=False))
+        if should_stop():
+            store.finish(key, "interrupted", usage=json.dumps(model.usage, ensure_ascii=False))
+            return "cancelled"
         recalled = []
         recent_ids = {m.id for m in recent}
-        candidates = [(m, vector) for m, vector in snapshot.candidates if m.id not in recent_ids and m.message_key not in current_ids]
+        candidates = [(m, vector) for m, vector in snapshot.candidates
+                      if m.id not in recent_ids and m.message_key not in current_ids]
         if candidates and getattr(config, "bilibili_history_rag_enabled", True):
             try:
                 from .plugins.ai_chat.rag.providers import build_embedding_provider
@@ -415,18 +488,27 @@ def generate_reply(store, binding, config, key, *, should_stop=lambda: False):
                     daily_note = {"day": note["day"], "text": note["text"][:2000]}
             except Exception:
                 pass
-        current = [{k: m[k] for k in ("text", "sent_at", "type", "unavailable")} for m in batch["messages"]]
-        payload = model.ask("reply", {"query": text, "owner_current_messages": current,
+        data = {"query": text, "owner_current_messages": current,
             "bilibili_recent": background, "bilibili_recalled": recalled, "daily_note": daily_note,
-            "current_time": datetime.now(BEIJING).isoformat(timespec="seconds"), "video_content_available": False})
+            "current_time": datetime.now(BEIJING).isoformat(timespec="seconds"),
+            "video_content_available": bool(verified_videos), "verified_video_content": verified_videos,
+            "owner_video_inputs": video_inputs, "owner_image_evidence": image_evidence,
+            "owner_image_inputs": image_inputs, "available_native_emotes": available_emotes}
+        payload = model.ask("reply", data, images=images) if images else model.ask("reply", data)
         draft = payload.get("reply")
         if not isinstance(draft, str) or not 1 <= len(draft.strip()) <= 300:
             raise ValueError("Invalid reply draft")
+        draft = draft.strip()
+        emote = payload.get("native_emote")
+        if isinstance(emote, str) and emote in available_emotes and emote not in draft and len(draft + emote) <= 300:
+            draft += emote
+        draft = reply_with_video_failures(draft, video_inputs)
         store.finish(key, "ready", draft=draft.strip(), usage=json.dumps(model.usage, ensure_ascii=False))
     except Exception:
         store.finish(key, "generation_failed", usage=json.dumps(model.usage, ensure_ascii=False))
         return "generation_failed"
     finally:
+        images.clear()
         model.close()
     return deliver_reply(store, binding, key, writer, should_stop=should_stop)
 
@@ -440,7 +522,7 @@ def run_inbox(store, binding, config, policy, *, once=False, emit=None, clock=ti
         store.recover()
         previous = store.state()
         store.update_state(run_id=run_id, pid=os.getpid(), phase="waiting", started_at=clock(),
-                           next_poll=max(clock(), previous.get("next_poll", 0)))
+                           next_poll=max(clock(), previous.get("next_poll", 0)), transport="direct_http")
         _atomic_write(store.session_path, json.dumps({"scope": store.scope, "run_id": run_id, "pid": os.getpid()}))
         should_stop = lambda: store.should_stop(run_id)
         emit({"event": "inbox_started"})

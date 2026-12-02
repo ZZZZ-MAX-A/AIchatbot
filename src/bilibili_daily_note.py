@@ -1,4 +1,4 @@
-"""One replaceable day of subtitle-based experiences, separate from sent messages."""
+"""One replaceable day of grounded video experiences, separate from sent messages."""
 from __future__ import annotations
 
 from contextlib import closing
@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import sqlite3
 
-from .bilibili_browse import BV, validate_summary
+from .bilibili_browse import BV, validate_summary, validate_content_evidence
 from .bilibili_history import HistoryScope
 
 
@@ -36,7 +36,15 @@ def render_note(note: dict) -> tuple[str, int]:
             paragraph += "我的感想：" + excerpt(item["impression"], 48) + "。"
         paragraph += "觉得值得分享。" if item["worth_sharing"] else "这次没有推荐分享。"
         if item["partial"]:
-            paragraph += "本次字幕读取有未覆盖部分。"
+            paragraph += "本次读取有未覆盖部分。"
+        if item.get("frame_times"):
+            paragraph += "画面只按少量抽帧观察。"
+        if item.get("speech_transcribed"):
+            ranges = item.get("audio_ranges", [])
+            if ranges:
+                times = "、".join(f"第{r['page']}P {r['start']:.0f}–{r['end']:.0f}秒" for r in ranges)
+                paragraph += f"语音转写范围：{times}。"
+            paragraph += "语音内容来自本地识别，可能有误；没有直接判断声音。"
         if paragraphs and len("\n".join([paragraph, *paragraphs])) > 600:
             break
         paragraphs.append(paragraph)
@@ -65,13 +73,7 @@ class BilibiliDailyNoteStore:
                 if _day(reviewed) != day or reviewed > now:
                     continue
                 evidence = result["evidence"]
-                pages = evidence["pages"]
-                verified = {p["page"] for p in pages if p["status"] == "available" and p.get("identity_verified") is True}
-                if (evidence["basis"] != "subtitles" or not evidence["segments"] or not verified
-                        or any(p["status"] == "error" for p in pages)
-                        or any(p.get("identity_verified") is not True for p in pages if p["status"] == "available")
-                        or any(s["page"] not in verified for s in evidence["segments"])):
-                    continue
+                validate_content_evidence(evidence, bvid=bvid)
                 summary = validate_summary(result["summary"], evidence)
                 if summary["content_alignment"] != "consistent":
                     continue
@@ -84,7 +86,11 @@ class BilibiliDailyNoteStore:
                     "content": "；".join(c["text"].strip() for c in summary["claims"])[:160],
                     "impression": summary.get("viewing_impression", ""),
                     "worth_sharing": summary["worth_sharing"], "partial": evidence.get("partial") is True,
-                    "basis": "verified_subtitles",
+                    "basis": "verified_subtitles" if evidence["basis"] == "subtitles" else evidence["basis"],
+                    "frame_times": [{"page": f["page"], "time": f["time"]} for f in evidence.get("frames", [])],
+                    "speech_transcribed": evidence.get("speech_transcribed") is True,
+                    "audio_ranges": [{k: c[k] for k in ("page", "start", "end")}
+                                     for c in evidence.get("audio_capture", []) if c.get("status") == "available"],
                 }
             except (KeyError, TypeError, ValueError, AttributeError, RuntimeError):
                 continue

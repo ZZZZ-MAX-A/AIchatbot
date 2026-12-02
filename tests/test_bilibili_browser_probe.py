@@ -82,7 +82,7 @@ class BrowserProbeTests(unittest.TestCase):
             with self.subTest(kind=type(data).__name__), self.assertRaises(BilibiliConnectorError):
                 normalized_video(data, BV, 1)
 
-    def capture(self, *, status=200, payload=None, raw=None, metadata=VIDEO):
+    def capture(self, *, status=200, payload=None, raw=None, metadata=VIDEO, with_frames=False, with_audio=False):
         self.browser = MagicMock()
         self.browser.events = []
         self.commands = []
@@ -113,6 +113,15 @@ class BrowserProbeTests(unittest.TestCase):
                             "status": status, "url": PLAYER_URL, "headers": {"content-type": "application/json"}}}),
                         event("Network.loadingFinished", {"requestId": "player"}),
                     ]
+                if with_audio and params["requestId"] == "fetch-doc":
+                    url = "https://api.bilibili.com/x/player/wbi/playurl?bvid=" + BV + "&cid=345"
+                    self.browser.events += [
+                        event("Fetch.requestPaused", {"requestId": "fetch-audio", "networkId": "network-audio",
+                              "resourceType": "XHR", "request": {"method": "GET", "url": url}}),
+                        event("Network.responseReceived", {"requestId": "network-audio", "response": {
+                              "status": 200, "url": url}}),
+                        event("Network.loadingFinished", {"requestId": "network-audio"}),
+                    ]
             if method == "Network.getResponseBody":
                 return {"body": raw if raw is not None else json.dumps(payload if payload is not None else {
                     "code": 0, "data": {"bvid": BV, "aid": 123, "cid": 345}})}
@@ -122,7 +131,37 @@ class BrowserProbeTests(unittest.TestCase):
         self.browser.call.side_effect = call
         self.browser.send_command.side_effect = send
         self.browser.receive.return_value = None
-        return capture_player(self.browser, BV, 1, self.log)
+        return capture_player(self.browser, BV, 1, self.log, with_frames=with_frames, with_audio=with_audio)
+
+    def test_audio_capture_correlates_fetch_network_id_not_fetch_request_id(self):
+        with patch("src.bilibili_browser_probe.capture_native_audio", return_value={"verified": True}) as audio:
+            result = self.capture(with_audio=True)
+        self.assertTrue(result["audio_source"])
+        requests, responses, finished = audio.call_args.args[3:]
+        self.assertIn("network-audio", requests)
+        self.assertNotIn("fetch-audio", requests)
+        self.assertIn("network-audio", responses)
+        self.assertIn("network-audio", finished)
+
+    def test_optional_frame_capture_uses_verified_native_identity_and_closes_tab(self):
+        visual = {"status": "sampled", "frames": [{"id": "P1F1"}], "images": []}
+        with patch("src.bilibili_visual.capture_video_frames", return_value=visual) as capture:
+            result = self.capture(with_frames=True)
+        self.assertEqual(result["visual"], visual)
+        self.assertEqual(capture.call_args.args[2]["bvid"], BV)
+        self.assertEqual(capture.call_args.args[2]["pages"][0]["cid"], 345)
+        self.assertEqual(self.commands[-1][0][0], "Target.closeTarget")
+
+    def test_frame_failure_keeps_subtitles_but_native_identity_mismatch_prevents_sampling(self):
+        with patch("src.bilibili_visual.capture_video_frames", side_effect=BilibiliConnectorError("synthetic")):
+            result = self.capture(with_frames=True)
+        self.assertEqual(result["reason"], "captured")
+        self.assertEqual(result["visual"]["frames"], [])
+        self.assertIn("player", result)
+        with patch("src.bilibili_visual.capture_video_frames") as capture:
+            result = self.capture(with_frames=True, payload={"code": 0, "data": {"bvid": BV, "aid": 123, "cid": 999}})
+        self.assertEqual(result["reason"], "page_identity_invalid")
+        capture.assert_not_called()
 
     def test_capture_intercepts_before_async_navigation_and_uses_native_response(self):
         result = self.capture()

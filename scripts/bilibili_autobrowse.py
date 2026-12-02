@@ -20,7 +20,7 @@ from src.bilibili_connector import BindingStore, BilibiliConnectorError, Deliver
 
 def show(data):
     data = dict(data)
-    for key in ("next_due", "last_round_at", "last_completed_at", "started_at", "stopped_at"):
+    for key in ("next_due", "last_round_at", "last_completed_at", "started_at", "stopped_at", "checked_at"):
         if isinstance(data.get(key), (int, float)):
             data[key] = datetime.fromtimestamp(data[key], BEIJING).isoformat(timespec="seconds")
     print(json.dumps(data, ensure_ascii=False), flush=True)
@@ -60,9 +60,18 @@ def main(argv=None) -> int:
                 return 0
             state = store.state()
             running = store.is_running()
+            now = time.time()
             show({"status": "running" if running else "not_running", "running": running,
-                  **state, "today": store.today(time.time()), "config_path": str(policy_path),
+                  **state, "today": store.today(now), "checked_at": now, "config_path": str(policy_path),
                   "log_path": str(home / "autobrowse.stdout.log")})
+            try:
+                show({"policy": asdict(BrowsePolicy.load(policy_path))})
+            except (OSError, ValueError, TypeError):
+                show({"policy_status": "unavailable"})
+            try:
+                show({"recent_rounds": store.recent_rounds()})
+            except Exception:
+                show({"recent_rounds_status": "unavailable"})
             try:
                 binding = BindingStore(home / "binding.json").load()
                 show({"share_quota": DeliveryStore(home / "deliveries.sqlite3").quota_status(binding)})
